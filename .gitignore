@@ -1,0 +1,31 @@
+# Build artifacts 3DS & PC
+build/
+build_pc/
+*.3dsx
+*.smdh
+*.elf
+*.cia
+*.cci
+*.3ds
+*.lst
+*.map
+
+# Binaires PC & modèles
+*.out
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# Python / Colab
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Éditeurs / OS
+.vscode/
+.idea/
+.DS_Store
