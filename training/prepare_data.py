@@ -36,15 +36,44 @@ TYPO_REPLACEMENTS = str.maketrans({
     "—": "-",
     "\u00A0": " ",
     "\u202F": " ",
+    "\uFE0F": "",
+    "\uFE0E": "",
+    "\u200D": "",
     "\t": " ",
     "\r": "",
 })
 
+EMOJI_TO_ASCII = {
+    "😊": ":)", "🙂": ":)", "☺": ":)", "😌": ":)",
+    "😄": ":D", "😃": ":D", "😀": ":D", "😁": ":D", "😆": "xD",
+    "😂": "xD", "🤣": "xD",
+    "😉": ";)", "😜": ";P", "😛": ":P", "😝": "xP",
+    "😍": "<3", "🥰": "<3", "😘": ":*", "😗": ":*", "😙": ":*", "😚": ":*",
+    "❤": "<3", "💕": "<3", "💖": "<3", "💗": "<3", "💘": "<3",
+    "💝": "<3", "💞": "<3", "💓": "<3", "♥": "<3",
+    "🧡": "<3", "💛": "<3", "💚": "<3", "💙": "<3", "💜": "<3", "🤍": "<3",
+    "😢": ":'(", "😭": ":'(",
+    "😞": ":(", "😔": ":(", "🙁": ":(", "☹": ":(", "😕": ":/", "😒": ":/",
+    "😮": ":o", "😲": ":o", "😱": ":O",
+    "😠": ">:(", "😡": ">:(",
+    "😎": "B)", "😇": "O:)", "🤗": ":)", "🤭": ":)", "😅": "^^'",
+    "👍": "+1", "👎": "-1", "👌": "ok",
+    "🔥": "*", "✨": "*", "⭐": "*", "🌟": "*", "🎉": "!", "🎊": "!",
+}
 
-def normalize_for_3ds(text: str) -> str:
+# Supprime les emojis rares non mappés (blocs symboles & pictogrammes) après conversion
+_EXTRA_EMOJI_RE = re.compile(r"[\U00010000-\U0010FFFF\u2600-\u27BF]")
+
+
+def normalize_for_3ds(text: str, strip_unmapped_emojis: bool = True) -> str:
     """Normalise un texte UTF-8 pour maximiser la compatibilité avec l'écran 3DS."""
     text = unicodedata.normalize("NFC", text)
     text = text.translate(TYPO_REPLACEMENTS)
+    for emoji, ascii_equiv in EMOJI_TO_ASCII.items():
+        if emoji in text:
+            text = text.replace(emoji, f" {ascii_equiv} ")
+    if strip_unmapped_emojis:
+        text = _EXTRA_EMOJI_RE.sub("", text)
     text = text.replace("œ", "oe").replace("Œ", "OE").replace("…", "...")
     text = re.sub(r" +", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
