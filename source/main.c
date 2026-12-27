@@ -52,7 +52,7 @@ static void print_header(const HardwareInfo *hw)
     consoleClear();
     console_utf8_reset();
 
-    console_printf_utf8(CONSOLE_CYAN "=== CitraLLM — Mini-LLM sur 3DS ===" CONSOLE_RESET "\n");
+    console_printf_utf8(CONSOLE_CYAN "=== LLeMon — Mini-LLM sur 3DS ===" CONSOLE_RESET "\n");
 
     if (hw->is_new3ds) {
         console_printf_utf8("Modèle  : " CONSOLE_GREEN "New 3DS (804 MHz + 2 Mo L2)" CONSOLE_RESET "\n");

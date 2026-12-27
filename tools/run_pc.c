@@ -96,8 +96,8 @@ int main(int argc, char **argv)
 
     const LlmConfig *c = &model.config;
     fprintf(stderr,
-        "[CitraLLM PC] Modèle chargé : dim=%d, hidden=%d, layers=%d, heads=%d (kv=%d), vocab=%d, seq=%d, shared=%s\n"
-        "[CitraLLM PC] Mémoire : poids=%.2f Mo, état+KV=%.2f Mo\n",
+        "[LLeMon PC] Modèle chargé : dim=%d, hidden=%d, layers=%d, heads=%d (kv=%d), vocab=%d, seq=%d, shared=%s\n"
+        "[LLeMon PC] Mémoire : poids=%.2f Mo, état+KV=%.2f Mo\n",
         c->dim, c->hidden_dim, c->n_layers, c->n_heads, c->n_kv_heads, c->vocab_size, c->seq_len,
         model.shared_weights ? "oui" : "non",
         (double)model.weights_bytes / (1024.0 * 1024.0),
@@ -180,7 +180,7 @@ int main(int argc, char **argv)
     if (pos > 1 && t_start > 0.0) {
         double elapsed = now_seconds() - t_start;
         double tok_s   = (elapsed > 0.0) ? ((double)(pos - 1) / elapsed) : 0.0;
-        fprintf(stderr, "[CitraLLM PC] %d tokens générés (%.1f tok/s)\n", pos, tok_s);
+        fprintf(stderr, "[LLeMon PC] %d tokens générés (%.1f tok/s)\n", pos, tok_s);
     }
 
     free(prompt_tokens);

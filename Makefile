@@ -9,7 +9,7 @@ ifneq (build,$(notdir $(CURDIR)))
 
 HOST_CC    ?= gcc
 PC_BUILD   := build_pc
-PC_TARGET  := $(PC_BUILD)/citra_llm_pc
+PC_TARGET  := $(PC_BUILD)/llemon_pc
 PC_CFLAGS  := -O3 -Wall -Wextra -std=c11 -Isource
 PC_SOURCES := tools/run_pc.c source/llm_engine.c source/tokenizer.c source/console_utf8.c
 
@@ -39,9 +39,9 @@ ifeq ($(strip $(DEVKITARM)),)
 $(error "Please set DEVKITARM in your environment. export DEVKITARM=/opt/devkitpro/devkitARM")
 endif
 
-export APP_TITLE       := CitraLLM
+export APP_TITLE       := LLeMon
 export APP_DESCRIPTION := Mini-LLM bilingue FR/EN embarqué sur Nintendo 3DS
-export APP_AUTHOR      := Tocram
+export APP_AUTHOR      := Anchorwave
 
 TOPDIR ?= $(CURDIR)
 include $(DEVKITARM)/3ds_rules

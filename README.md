@@ -1,0 +1,60 @@
+# LLeMon 🍋
+
+Un **mini-LLM bilingue Français / Anglais** en C pur, conçu pour tourner directement sur **Nintendo 3DS** (Old 3DS & New 3DS) sans serveur externe.
+
+> *Projet en cours de développement (WIP).*
+
+## Objectif
+
+Faire tourner un Transformer de type **Llama minimaliste** (RMSNorm, RoPE, SwiGLU, GQA, inspiré de [`llama2.c`](https://github.com/karpathy/llama2.c)) en local sur le hardware de la console :
+
+- **Binaire unique Old 3DS / New 3DS** (`ARMv6K` + `VFPv2`)
+- Détection automatique de la **New 3DS** (`APT_CheckNew3DS` + `osSetSpeedupEnable(true)` pour les 804 MHz et les 2 Mo de cache L2)
+- Interface minimaliste : console texte en haut (avec transcodage UTF-8 → CP437 pour les accents français) et clavier tactile natif (`swkbd`) en bas
+- Exécution **FP32** pour la validation, puis quantification **INT8 (`Q8_0`)** et multithreading pour la performance
+
+## État d'avancement
+
+- [x] **Brique 0 — Toolchain :** Configuration `devkitARM` / `libctru` et build `.3dsx`
+- [x] **Brique 1 — UI minimale 3DS :** Détection hardware, affichage console avec accents FR, saisie via `swkbd`
+- [x] **Brique 2 — Moteur d'inférence C (PC) :** Tokenizer BPE + moteur Llama FP32 validé sur Linux (`stories260K.bin`)
+- [ ] **Brique 3 — Entraînement FR/EN :** Préparation du corpus, tokenizer BPE 2 048 et entraînement PyTorch (~2M–3M params)
+- [ ] **Brique 4 — Portage 3DS (V1 FP32) :** Chargement depuis la carte SD (`sdmc:/`) et génération sur console
+- [ ] **Brique 5 — Optimisation INT8 & Multithread :** Quantification `Q8_0` et parallélisation des `matmul`
+- [ ] **Brique 6 — Packaging `.cia` :** Build installable via FBI (avec mode mémoire étendu sur Old 3DS)
+
+## Compilation & test
+
+### Version PC (Linux / `gcc`)
+
+```bash
+make pc
+./build_pc/llemon_pc models/stories260K.bin -z models/tok512.bin -i "Once upon a time" -t 0.8 -p 0.9
+```
+
+### Version Nintendo 3DS (`devkitARM` + `3ds-dev`)
+
+```bash
+make
+# Envoi en Wi-Fi vers Homebrew Launcher (NetLoader) :
+make run
+```
+
+## Structure du dépôt
+
+```text
+├── Makefile            # Règles PC (gcc) et 3DS (devkitARM)
+├── source/
+│   ├── main.c          # Entrée 3DS, détection hardware, boucle UI (swkbd + console)
+│   ├── console_utf8.*  # Transcodage UTF-8 -> CP437 pour les accents français
+│   ├── llm_engine.*    # Moteur d'inférence Llama FP32 en C11 pur
+│   └── tokenizer.*     # Tokenizer BPE compatible llama2.c
+├── tools/
+│   └── run_pc.c        # Runner CLI pour valider le moteur sur PC
+├── training/           # Scripts d'entraînement PyTorch (à venir)
+└── packaging/          # Configuration .cia (à venir)
+```
+
+## Auteur
+
+Anchorwave
