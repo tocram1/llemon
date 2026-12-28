@@ -17,6 +17,8 @@ build_pc/
 *.pth
 *.safetensors
 *.onnx
+*.model
+models/
 
 # Python / Colab
 __pycache__/
@@ -29,3 +31,7 @@ venv/
 .vscode/
 .idea/
 .DS_Store
+
+# Données d'entraînement
+training/training_data/*
+!training/training_data/.gitkeep
