@@ -60,7 +60,7 @@ INCLUDES := source
 #---------------------------------------------------------------------------------
 ARCH := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
-CFLAGS := -g -Wall -Wextra -O2 -std=gnu11 -mword-relocations \
+CFLAGS := -g -Wall -Wextra -O3 -std=gnu11 -mword-relocations \
           -ffunction-sections -fdata-sections \
           $(ARCH) $(INCLUDE) -D__3DS__
 
