@@ -5,8 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __3DS__
+#include <3ds.h>
+#endif
+
 /* -------------------------------------------------------------------------- */
-/* Primitives mathématiques C pur (FP32)                                      */
+/* Primitives mathématiques C pur (FP32 + Q8_0 + SIMD ARMv6K)                 */
 /* -------------------------------------------------------------------------- */
 
 static void rmsnorm(float *o, const float *x, const float *restrict weight, int size)
@@ -46,13 +50,145 @@ static void softmax(float *x, int size)
 }
 
 /**
- * Produit matrice-vecteur : xout[d] = W[d, n] * x[n].
- * C'est le cœur chaud (~90% du temps d'exécution) qui sera quantifié en Q8_0
- * et parallélisé à la Brique 5.
+ * Quantifie à la volée un vecteur d'activations FP32 en INT8 symétrique par blocs (Q8_0).
  */
-static void matmul(float *restrict xout, const float *restrict x, const float *restrict w, int n, int d)
+static void quantize_q8(QuantizedTensor *qx, const float *restrict x, int n, int gs)
 {
-    for (int i = 0; i < d; i++) {
+    int num_groups = n / gs;
+    const float q_max = 127.0f;
+
+    for (int group = 0; group < num_groups; group++) {
+        const float *xg = x + (size_t)group * (size_t)gs;
+        int8_t *qg      = qx->q + (size_t)group * (size_t)gs;
+
+        float wmax = 0.0f;
+        for (int i = 0; i < gs; i++) {
+            float val = fabsf(xg[i]);
+            if (val > wmax) {
+                wmax = val;
+            }
+        }
+
+        float scale = wmax / q_max;
+        qx->s[group] = scale;
+
+        if (wmax > 0.0f) {
+            float inv_scale = q_max / wmax;
+            for (int i = 0; i < gs; i++) {
+                float scaled = xg[i] * inv_scale;
+                /* Arrondi inline sans appel libm roundf() (économise ~6400 appels/token sur ARM11) */
+                int q = (int)(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
+                if (q > 127) q = 127;
+                else if (q < -127) q = -127;
+                qg[i] = (int8_t)q;
+            }
+        } else {
+            memset(qg, 0, (size_t)gs);
+        }
+    }
+}
+
+/**
+ * Déquantifie une seule ligne (ex: embedding d'un token) de Q8_0 vers FP32.
+ */
+static void dequantize_row_q8(float *restrict out, const QuantizedTensor *qt, int row, int dim, int gs)
+{
+    size_t elem_off  = (size_t)row * (size_t)dim;
+    size_t scale_off = elem_off / (size_t)gs;
+    int num_groups   = dim / gs;
+
+    for (int g = 0; g < num_groups; g++) {
+        float scale = qt->s[scale_off + (size_t)g];
+        const int8_t *qg = qt->q + elem_off + (size_t)g * (size_t)gs;
+        float *og        = out + (size_t)g * (size_t)gs;
+        for (int i = 0; i < gs; i++) {
+            og[i] = (float)qg[i] * scale;
+        }
+    }
+}
+
+/**
+ * Produit scalaire INT8 x INT8 -> INT32.
+ * Sur Nintendo 3DS (ARM11 / ARMv6K), exploite le SIMD entier 32-bit matériel :
+ * SXTB16 (extraction de 2 int8 signés -> 2 int16) + SMLAD (double MAC en 1 cycle).
+ */
+static inline int32_t dot_i8(const int8_t *restrict a, const int8_t *restrict b, int count)
+{
+    int32_t acc = 0;
+
+#if defined(__ARM_ARCH) && (__ARM_ARCH == 6) && defined(__ARM_FEATURE_SIMD32)
+    int j = 0;
+    /* Déroulage x2 (8 poids par itération) pour masquer la latence mémoire sur ARM11 */
+    for (; j <= count - 8; j += 8) {
+        uint32_t wa0, wb0, wa1, wb1;
+        memcpy(&wa0, a + j,     4);
+        memcpy(&wb0, b + j,     4);
+        memcpy(&wa1, a + j + 4, 4);
+        memcpy(&wb1, b + j + 4, 4);
+        uint32_t t0, t1;
+        __asm__ (
+            "sxtb16 %[t0], %[wa0]\n\t"
+            "sxtb16 %[t1], %[wb0]\n\t"
+            "smlad  %[acc], %[t0], %[t1], %[acc]\n\t"
+            "sxtb16 %[t0], %[wa0], ror #8\n\t"
+            "sxtb16 %[t1], %[wb0], ror #8\n\t"
+            "smlad  %[acc], %[t0], %[t1], %[acc]\n\t"
+            "sxtb16 %[t0], %[wa1]\n\t"
+            "sxtb16 %[t1], %[wb1]\n\t"
+            "smlad  %[acc], %[t0], %[t1], %[acc]\n\t"
+            "sxtb16 %[t0], %[wa1], ror #8\n\t"
+            "sxtb16 %[t1], %[wb1], ror #8\n\t"
+            "smlad  %[acc], %[t0], %[t1], %[acc]\n\t"
+            : [acc] "+r" (acc),
+              [t0]  "=&r" (t0),
+              [t1]  "=&r" (t1)
+            : [wa0] "r" (wa0),
+              [wb0] "r" (wb0),
+              [wa1] "r" (wa1),
+              [wb1] "r" (wb1)
+        );
+    }
+    for (; j <= count - 4; j += 4) {
+        uint32_t wa, wb;
+        memcpy(&wa, a + j, 4);
+        memcpy(&wb, b + j, 4);
+        uint32_t t0, t1;
+        __asm__ (
+            "sxtb16 %[t0], %[wa]\n\t"
+            "sxtb16 %[t1], %[wb]\n\t"
+            "smlad  %[acc], %[t0], %[t1], %[acc]\n\t"
+            "sxtb16 %[t0], %[wa], ror #8\n\t"
+            "sxtb16 %[t1], %[wb], ror #8\n\t"
+            "smlad  %[acc], %[t0], %[t1], %[acc]\n\t"
+            : [acc] "+r" (acc),
+              [t0]  "=&r" (t0),
+              [t1]  "=&r" (t1)
+            : [wa]  "r" (wa),
+              [wb]  "r" (wb)
+        );
+    }
+    for (; j < count; j++) {
+        acc += (int32_t)a[j] * (int32_t)b[j];
+    }
+#else
+    for (int j = 0; j < count; j++) {
+        acc += (int32_t)a[j] * (int32_t)b[j];
+    }
+#endif
+
+    return acc;
+}
+
+static void matmul_fp32_range(
+    float *restrict xout,
+    const float *restrict x,
+    const float *restrict w,
+    int n,
+    int start_row,
+    int end_row
+)
+{
+    for (int i = start_row; i < end_row; i++) {
         float val = 0.0f;
         const float *restrict row = w + (size_t)i * (size_t)n;
         for (int j = 0; j < n; j++) {
@@ -62,8 +198,306 @@ static void matmul(float *restrict xout, const float *restrict x, const float *r
     }
 }
 
+static void matmul_q8_range(
+    float *restrict xout,
+    const QuantizedTensor *qx,
+    const QuantizedTensor *qw,
+    int n,
+    int gs,
+    int start_row,
+    int end_row
+)
+{
+    int n_groups = n / gs;
+    const int8_t *restrict xq = qx->q;
+    const float  *restrict xs = qx->s;
+
+    for (int i = start_row; i < end_row; i++) {
+        float val = 0.0f;
+        size_t row_off   = (size_t)i * (size_t)n;
+        const int8_t *wq = qw->q + row_off;
+        const float  *ws = qw->s + (row_off / (size_t)gs);
+
+        for (int g = 0; g < n_groups; g++) {
+            int32_t ival = dot_i8(wq + (size_t)g * (size_t)gs, xq + (size_t)g * (size_t)gs, gs);
+            val += (float)ival * ws[g] * xs[g];
+        }
+        xout[i] = val;
+    }
+}
+
 /* -------------------------------------------------------------------------- */
-/* Allocation et chargement du modèle                                         */
+/* Pool de threads persistant 3DS avec work-stealing atomique                 */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    bool                   is_q8;
+    float                 *xout;
+    const float           *x_f32;
+    const float           *w_f32;
+    const QuantizedTensor *qx;
+    const QuantizedTensor *qw;
+    int                    group_size;
+    int                    n;
+    int                    d;
+} MatmulJob;
+
+static inline void execute_job_range(const MatmulJob *job, int start_row, int end_row)
+{
+    if (job->is_q8) {
+        matmul_q8_range(job->xout, job->qx, job->qw, job->n, job->group_size, start_row, end_row);
+    } else {
+        matmul_fp32_range(job->xout, job->x_f32, job->w_f32, job->n, start_row, end_row);
+    }
+}
+
+#ifdef __3DS__
+
+#define MAX_3DS_WORKERS    2
+#define WORKER_STACK_BYTES (16 * 1024)
+#define WORKER_ROW_CHUNK   16
+
+typedef struct {
+    Thread     handle;
+    LightEvent start_event;
+    int        core_id;
+} WorkerSlot;
+
+typedef struct {
+    WorkerSlot    workers[MAX_3DS_WORKERS];
+    int           num_workers;
+    bool          initialized;
+    bool          enabled;
+    volatile bool stop_flag;
+    LightEvent    done_event;
+    int           next_row;
+    int           remaining_workers;
+    MatmulJob     job;
+} ThreadPool3DS;
+
+static ThreadPool3DS g_pool = {0};
+
+static void pool_run_chunks(void)
+{
+    const MatmulJob *job = &g_pool.job;
+    int d = job->d;
+
+    for (;;) {
+        int start = __atomic_fetch_add(&g_pool.next_row, WORKER_ROW_CHUNK, __ATOMIC_RELAXED);
+        if (start >= d) {
+            break;
+        }
+        int end = start + WORKER_ROW_CHUNK;
+        if (end > d) {
+            end = d;
+        }
+        execute_job_range(job, start, end);
+    }
+}
+
+static void worker_thread_main(void *arg)
+{
+    WorkerSlot *slot = (WorkerSlot *)arg;
+
+    for (;;) {
+        LightEvent_Wait(&slot->start_event);
+        if (g_pool.stop_flag) {
+            break;
+        }
+
+        pool_run_chunks();
+
+        if (__atomic_sub_fetch(&g_pool.remaining_workers, 1, __ATOMIC_ACQ_REL) == 0) {
+            LightEvent_Signal(&g_pool.done_event);
+        }
+    }
+}
+
+static bool try_spawn_worker(int core_id, int prio)
+{
+    if (g_pool.num_workers >= MAX_3DS_WORKERS) {
+        return false;
+    }
+
+    WorkerSlot *slot = &g_pool.workers[g_pool.num_workers];
+    slot->core_id = core_id;
+    LightEvent_Init(&slot->start_event, RESET_ONESHOT);
+
+    Thread t = threadCreate(worker_thread_main, slot, WORKER_STACK_BYTES, prio, core_id, false);
+    if (!t) {
+        return false;
+    }
+
+    slot->handle = t;
+    g_pool.num_workers++;
+    return true;
+}
+
+int llm_threads_init(bool is_new3ds)
+{
+    if (g_pool.initialized) {
+        return 1 + g_pool.num_workers;
+    }
+
+    memset(&g_pool, 0, sizeof(g_pool));
+    LightEvent_Init(&g_pool.done_event, RESET_ONESHOT);
+    g_pool.stop_flag   = false;
+    g_pool.enabled     = true;
+    g_pool.initialized = true;
+
+    s32 main_prio = 0x30;
+    svcGetThreadPriority(&main_prio, CUR_THREAD_HANDLE);
+    int syscore_prio = (main_prio < 0x3F) ? (int)(main_prio + 1) : 0x3F;
+
+    /*
+     * Sur New 3DS : on privilégie le Cœur 2 (100 % dédié app, jamais préempté par l'OS).
+     * On évite d'ajouter le Cœur 1 (Syscore 30 %) en même temps car sa préemption OS
+     * bloquerait les Cœurs 0 et 2 en attente sur de courts matmul Q8_0.
+     * Sur Old 3DS : seul le Cœur 1 est dispo ; on le crée pour le toggle benchmark mais
+     * on démarre en Mono par défaut (15+ tok/s sans attente de tranche Syscore).
+     */
+    bool has_core2 = false;
+    if (is_new3ds) {
+        has_core2 = try_spawn_worker(2, (int)main_prio);
+    }
+    if (!has_core2) {
+        try_spawn_worker(1, syscore_prio);
+    }
+    g_pool.enabled = has_core2;
+
+    return 1 + g_pool.num_workers;
+}
+
+void llm_threads_shutdown(void)
+{
+    if (!g_pool.initialized) {
+        return;
+    }
+
+    g_pool.stop_flag = true;
+    __dmb();
+
+    for (int w = 0; w < g_pool.num_workers; w++) {
+        LightEvent_Signal(&g_pool.workers[w].start_event);
+    }
+    for (int w = 0; w < g_pool.num_workers; w++) {
+        if (g_pool.workers[w].handle) {
+            threadJoin(g_pool.workers[w].handle, U64_MAX);
+            threadFree(g_pool.workers[w].handle);
+            g_pool.workers[w].handle = NULL;
+        }
+    }
+
+    g_pool.num_workers = 0;
+    g_pool.initialized = false;
+}
+
+void llm_threads_set_enabled(bool enabled)
+{
+    g_pool.enabled = enabled;
+}
+
+int llm_threads_get_count(void)
+{
+    if (!g_pool.initialized || !g_pool.enabled) {
+        return 1;
+    }
+    return 1 + g_pool.num_workers;
+}
+
+int llm_threads_get_max_count(void)
+{
+    if (!g_pool.initialized) {
+        return 1;
+    }
+    return 1 + g_pool.num_workers;
+}
+
+static void matmul_dispatch(const MatmulJob *job)
+{
+    /* Ne réveille les workers que sur les matrices assez grosses pour amortir la synchro */
+    if (!g_pool.initialized || !g_pool.enabled || g_pool.num_workers == 0 ||
+        job->d < 128 || (size_t)job->n * (size_t)job->d < 32768) {
+        execute_job_range(job, 0, job->d);
+        return;
+    }
+
+    g_pool.job = *job;
+    __atomic_store_n(&g_pool.next_row, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pool.remaining_workers, g_pool.num_workers, __ATOMIC_RELEASE);
+
+    for (int w = 0; w < g_pool.num_workers; w++) {
+        LightEvent_Signal(&g_pool.workers[w].start_event);
+    }
+
+    /* Le Cœur 0 participe directement au work-stealing */
+    pool_run_chunks();
+
+    /* Attend que tous les workers aient terminé leur dernier bloc */
+    LightEvent_Wait(&g_pool.done_event);
+}
+
+#else /* PC / Linux : exécution mono-thread directe */
+
+int llm_threads_init(bool is_new3ds)
+{
+    (void)is_new3ds;
+    return 1;
+}
+
+void llm_threads_shutdown(void) {}
+
+void llm_threads_set_enabled(bool enabled)
+{
+    (void)enabled;
+}
+
+int llm_threads_get_count(void)
+{
+    return 1;
+}
+
+int llm_threads_get_max_count(void)
+{
+    return 1;
+}
+
+static void matmul_dispatch(const MatmulJob *job)
+{
+    execute_job_range(job, 0, job->d);
+}
+
+#endif /* __3DS__ */
+
+static void matmul_fp32(float *xout, const float *x, const float *w, int n, int d)
+{
+    MatmulJob job;
+    memset(&job, 0, sizeof(job));
+    job.is_q8 = false;
+    job.xout  = xout;
+    job.x_f32 = x;
+    job.w_f32 = w;
+    job.n     = n;
+    job.d     = d;
+    matmul_dispatch(&job);
+}
+
+static void matmul_q8(float *xout, const QuantizedTensor *qx, const QuantizedTensor *qw, int n, int d, int gs)
+{
+    MatmulJob job;
+    memset(&job, 0, sizeof(job));
+    job.is_q8      = true;
+    job.xout       = xout;
+    job.qx         = qx;
+    job.qw         = qw;
+    job.group_size = gs;
+    job.n          = n;
+    job.d          = d;
+    matmul_dispatch(&job);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Allocation et chargement du modèle (FP32 v0 et Q8_0 v2)                    */
 /* -------------------------------------------------------------------------- */
 
 static int precompute_rope_tables(LlmRunState *s, const LlmConfig *p)
@@ -92,7 +526,7 @@ static int precompute_rope_tables(LlmRunState *s, const LlmConfig *p)
     return 0;
 }
 
-static int malloc_run_state(LlmRunState *s, const LlmConfig *p, size_t *out_bytes)
+static int malloc_run_state(LlmRunState *s, const LlmConfig *p, bool is_quantized, int gs, size_t *out_bytes)
 {
     int head_size = p->dim / p->n_heads;
     int kv_dim    = (p->dim * p->n_kv_heads) / p->n_heads;
@@ -121,13 +555,27 @@ static int malloc_run_state(LlmRunState *s, const LlmConfig *p, size_t *out_byte
         return -1;
     }
 
+    size_t extra_q_bytes = 0;
+    if (is_quantized) {
+        size_t dim_g = dim / (size_t)gs;
+        size_t hid_g = hidden_dim / (size_t)gs;
+        s->xq.q = (int8_t *)calloc(dim, sizeof(int8_t));
+        s->xq.s = (float *)calloc(dim_g, sizeof(float));
+        s->hq.q = (int8_t *)calloc(hidden_dim, sizeof(int8_t));
+        s->hq.s = (float *)calloc(hid_g, sizeof(float));
+        if (!s->xq.q || !s->xq.s || !s->hq.q || !s->hq.s) {
+            return -1;
+        }
+        extra_q_bytes = dim + hidden_dim + (dim_g + hid_g) * sizeof(float);
+    }
+
     if (precompute_rope_tables(s, p) != 0) {
         return -1;
     }
 
     if (out_bytes) {
         size_t total_floats = 4 * dim + 2 * hidden_dim + att_sz + vocab + 2 * kv_sz + 2 * rope_sz;
-        *out_bytes = total_floats * sizeof(float);
+        *out_bytes = total_floats * sizeof(float) + extra_q_bytes;
     }
 
     return 0;
@@ -151,43 +599,152 @@ static bool validate_config(const LlmConfig *p)
     return true;
 }
 
-int llm_load(LlmModel *model, const char *checkpoint_path)
+static QuantizedTensor *map_quantized_array(uint8_t **ptr, size_t n_tensors, size_t size_each, size_t gs)
 {
-    if (!model || !checkpoint_path) {
+    QuantizedTensor *arr = (QuantizedTensor *)calloc(n_tensors, sizeof(QuantizedTensor));
+    if (!arr) {
+        return NULL;
+    }
+
+    size_t scale_bytes = (size_each / gs) * sizeof(float);
+    for (size_t i = 0; i < n_tensors; i++) {
+        arr[i].q = (int8_t *)(*ptr);
+        *ptr += size_each;
+        arr[i].s = (float *)(*ptr);
+        *ptr += scale_bytes;
+    }
+    return arr;
+}
+
+static int load_q8_v2(LlmModel *model, FILE *file, long file_size)
+{
+    if (file_size <= 256) {
         return -1;
     }
 
-    memset(model, 0, sizeof(*model));
+    int32_t version = 0;
+    uint8_t shared_flag = 0;
+    int32_t gs = 0;
 
-    FILE *file = fopen(checkpoint_path, "rb");
-    if (!file) {
+    if (fread(&version, sizeof(int32_t), 1, file) != 1 || version != 2) {
+        return -1;
+    }
+    if (fread(&model->config, sizeof(LlmConfig), 1, file) != 1) {
+        return -1;
+    }
+    if (fread(&shared_flag, sizeof(uint8_t), 1, file) != 1 ||
+        fread(&gs, sizeof(int32_t), 1, file) != 1) {
         return -1;
     }
 
-    if (fseek(file, 0, SEEK_END) != 0) {
-        fclose(file);
+    model->shared_weights = (shared_flag != 0);
+    model->is_quantized   = true;
+    model->group_size     = gs;
+
+    if (!validate_config(&model->config)) {
         return -1;
     }
-    long file_size = ftell(file);
+
+    const LlmConfig *p = &model->config;
+    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    if (gs < 4 || (gs % 4) != 0 ||
+        (p->dim % gs) != 0 || (p->hidden_dim % gs) != 0 || (kv_dim % gs) != 0) {
+        return -1;
+    }
+
+    size_t dim        = (size_t)p->dim;
+    size_t hidden_dim = (size_t)p->hidden_dim;
+    size_t n_layers   = (size_t)p->n_layers;
+    size_t kv_dim_sz  = (size_t)kv_dim;
+    size_t vocab_size = (size_t)p->vocab_size;
+    size_t gs_sz      = (size_t)gs;
+
+    /* Vérification exacte de la taille attendue du payload */
+    size_t rms_bytes = (2 * n_layers * dim + dim) * sizeof(float);
+    size_t q_elems =
+        vocab_size * dim +
+        n_layers * dim * dim +
+        n_layers * dim * kv_dim_sz +
+        n_layers * dim * kv_dim_sz +
+        n_layers * dim * dim +
+        n_layers * dim * hidden_dim +
+        n_layers * hidden_dim * dim +
+        n_layers * dim * hidden_dim +
+        (model->shared_weights ? 0 : (vocab_size * dim));
+    size_t expected_payload = rms_bytes + q_elems + (q_elems / gs_sz) * sizeof(float);
+    size_t actual_payload   = (size_t)file_size - 256;
+
+    if (actual_payload < expected_payload) {
+        return -1;
+    }
+
+    if (fseek(file, 256, SEEK_SET) != 0) {
+        return -1;
+    }
+
+    model->raw_data = (uint8_t *)malloc(actual_payload);
+    if (!model->raw_data) {
+        return -1;
+    }
+    model->weights_bytes = actual_payload;
+
+    if (fread(model->raw_data, 1, actual_payload, file) != actual_payload) {
+        return -1;
+    }
+
+    LlmWeights *w = &model->weights;
+    uint8_t *ptr = model->raw_data;
+
+    /* 1. Poids RMSNorm en FP32 */
+    w->rms_att_weight   = (float *)ptr; ptr += n_layers * dim * sizeof(float);
+    w->rms_ffn_weight   = (float *)ptr; ptr += n_layers * dim * sizeof(float);
+    w->rms_final_weight = (float *)ptr; ptr += dim * sizeof(float);
+
+    /* 2. Tenseurs quantifiés Q8_0 */
+    w->q_tokens.q = (int8_t *)ptr; ptr += vocab_size * dim;
+    w->q_tokens.s = (float *)ptr;  ptr += (vocab_size * dim / gs_sz) * sizeof(float);
+
+    w->q_wq = map_quantized_array(&ptr, n_layers, dim * dim, gs_sz);
+    w->q_wk = map_quantized_array(&ptr, n_layers, dim * kv_dim_sz, gs_sz);
+    w->q_wv = map_quantized_array(&ptr, n_layers, dim * kv_dim_sz, gs_sz);
+    w->q_wo = map_quantized_array(&ptr, n_layers, dim * dim, gs_sz);
+    w->q_w1 = map_quantized_array(&ptr, n_layers, dim * hidden_dim, gs_sz);
+    w->q_w2 = map_quantized_array(&ptr, n_layers, hidden_dim * dim, gs_sz);
+    w->q_w3 = map_quantized_array(&ptr, n_layers, dim * hidden_dim, gs_sz);
+
+    if (!w->q_wq || !w->q_wk || !w->q_wv || !w->q_wo || !w->q_w1 || !w->q_w2 || !w->q_w3) {
+        return -1;
+    }
+
+    if (model->shared_weights) {
+        w->q_wcls = w->q_tokens;
+    } else {
+        w->q_wcls.q = (int8_t *)ptr; ptr += vocab_size * dim;
+        w->q_wcls.s = (float *)ptr;  ptr += (vocab_size * dim / gs_sz) * sizeof(float);
+    }
+
+    return malloc_run_state(&model->state, p, true, gs, &model->state_bytes);
+}
+
+static int load_fp32_v0(LlmModel *model, FILE *file, long file_size)
+{
     if (file_size <= (long)sizeof(LlmConfig)) {
-        fclose(file);
         return -1;
     }
     rewind(file);
 
     if (fread(&model->config, sizeof(LlmConfig), 1, file) != 1) {
-        fclose(file);
         return -1;
     }
 
-    /* Convention llama2.c : vocab_size > 0 => weight tying, < 0 => wcls séparé */
     model->shared_weights = (model->config.vocab_size > 0);
     if (model->config.vocab_size < 0) {
         model->config.vocab_size = -model->config.vocab_size;
     }
+    model->is_quantized = false;
+    model->group_size   = 0;
 
     if (!validate_config(&model->config)) {
-        fclose(file);
         return -1;
     }
 
@@ -200,54 +757,45 @@ int llm_load(LlmModel *model, const char *checkpoint_path)
     size_t vocab_size = (size_t)p->vocab_size;
     size_t seq_len    = (size_t)p->seq_len;
 
-    /* Calcul du nombre de flottants attendus dans le fichier */
     size_t n_core =
-        vocab_size * dim +                    /* token_embedding_table */
-        n_layers * dim +                      /* rms_att_weight */
-        n_layers * dim * dim +                /* wq */
-        n_layers * dim * kv_dim +             /* wk */
-        n_layers * dim * kv_dim +             /* wv */
-        n_layers * dim * dim +                /* wo */
-        n_layers * dim +                      /* rms_ffn_weight */
-        n_layers * dim * hidden_dim +         /* w1 */
-        n_layers * hidden_dim * dim +         /* w2 */
-        n_layers * dim * hidden_dim +         /* w3 */
-        dim;                                  /* rms_final_weight */
+        vocab_size * dim +
+        n_layers * dim +
+        n_layers * dim * dim +
+        n_layers * dim * kv_dim +
+        n_layers * dim * kv_dim +
+        n_layers * dim * dim +
+        n_layers * dim +
+        n_layers * dim * hidden_dim +
+        n_layers * hidden_dim * dim +
+        n_layers * dim * hidden_dim +
+        dim;
 
-    size_t n_rope_legacy = seq_len * head_size; /* freq_cis_real + freq_cis_imag */
+    size_t n_rope_legacy = seq_len * head_size;
     size_t n_wcls        = model->shared_weights ? 0 : (vocab_size * dim);
 
     size_t payload_bytes = (size_t)file_size - sizeof(LlmConfig);
     if (payload_bytes % sizeof(float) != 0) {
-        fclose(file);
         return -1;
     }
     size_t payload_floats = payload_bytes / sizeof(float);
-
     if (payload_floats < n_core + n_wcls) {
-        fclose(file);
         return -1;
     }
 
     bool has_legacy_rope = (!model->shared_weights && payload_floats >= n_core + n_rope_legacy + n_wcls);
 
-    model->weights_data = (float *)malloc(payload_bytes);
-    if (!model->weights_data) {
-        fclose(file);
+    model->raw_data = (uint8_t *)malloc(payload_bytes);
+    if (!model->raw_data) {
         return -1;
     }
     model->weights_bytes = payload_bytes;
 
-    if (fread(model->weights_data, 1, payload_bytes, file) != payload_bytes) {
-        fclose(file);
-        llm_free(model);
+    if (fread(model->raw_data, 1, payload_bytes, file) != payload_bytes) {
         return -1;
     }
-    fclose(file);
 
-    /* Mapping séquentiel des tenseurs dans le buffer unique */
     LlmWeights *w = &model->weights;
-    float *ptr = model->weights_data;
+    float *ptr = (float *)model->raw_data;
 
     w->token_embedding_table = ptr; ptr += vocab_size * dim;
     w->rms_att_weight        = ptr; ptr += n_layers * dim;
@@ -266,11 +814,48 @@ int llm_load(LlmModel *model, const char *checkpoint_path)
     }
     w->wcls = model->shared_weights ? w->token_embedding_table : ptr;
 
-    if (malloc_run_state(&model->state, p, &model->state_bytes) != 0) {
-        llm_free(model);
+    return malloc_run_state(&model->state, p, false, 0, &model->state_bytes);
+}
+
+int llm_load(LlmModel *model, const char *checkpoint_path)
+{
+    if (!model || !checkpoint_path) {
         return -1;
     }
 
+    memset(model, 0, sizeof(*model));
+
+    FILE *file = fopen(checkpoint_path, "rb");
+    if (!file) {
+        return -1;
+    }
+
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return -1;
+    }
+    long file_size = ftell(file);
+    if (file_size <= 4) {
+        fclose(file);
+        return -1;
+    }
+    rewind(file);
+
+    uint32_t magic = 0;
+    if (fread(&magic, sizeof(uint32_t), 1, file) != 1) {
+        fclose(file);
+        return -1;
+    }
+
+    int rc = (magic == LLM_Q8_MAGIC)
+                 ? load_q8_v2(model, file, file_size)
+                 : load_fp32_v0(model, file, file_size);
+
+    fclose(file);
+    if (rc != 0) {
+        llm_free(model);
+        return -1;
+    }
     return 0;
 }
 
@@ -280,7 +865,15 @@ void llm_free(LlmModel *model)
         return;
     }
 
-    free(model->weights_data);
+    free(model->raw_data);
+    free(model->weights.q_wq);
+    free(model->weights.q_wk);
+    free(model->weights.q_wv);
+    free(model->weights.q_wo);
+    free(model->weights.q_w1);
+    free(model->weights.q_w2);
+    free(model->weights.q_w3);
+
     free(model->state.x);
     free(model->state.xb);
     free(model->state.xb2);
@@ -293,6 +886,10 @@ void llm_free(LlmModel *model)
     free(model->state.value_cache);
     free(model->state.rope_cos);
     free(model->state.rope_sin);
+    free(model->state.xq.q);
+    free(model->state.xq.s);
+    free(model->state.hq.q);
+    free(model->state.hq.s);
 
     memset(model, 0, sizeof(*model));
 }
@@ -303,14 +900,14 @@ void llm_reset_cache(LlmModel *model)
         return;
     }
     const LlmConfig *p = &model->config;
-    size_t kv_dim = (size_t)((p->dim * p->n_kv_heads) / p->n_heads);
+    size_t kv_dim   = (size_t)((p->dim * p->n_kv_heads) / p->n_heads);
     size_t kv_bytes = (size_t)p->n_layers * (size_t)p->seq_len * kv_dim * sizeof(float);
     memset(model->state.key_cache, 0, kv_bytes);
     memset(model->state.value_cache, 0, kv_bytes);
 }
 
 /* -------------------------------------------------------------------------- */
-/* Passe avant du Transformer (architecture Llama : RMSNorm + RoPE + SwiGLU)  */
+/* Passe avant du Transformer (FP32 et Q8_0 unifiés)                          */
 /* -------------------------------------------------------------------------- */
 
 float *llm_forward(LlmModel *model, int token, int pos)
@@ -329,11 +926,17 @@ float *llm_forward(LlmModel *model, int token, int pos)
     int half_head  = head_size / 2;
     int kv_dim     = (dim * p->n_kv_heads) / p->n_heads;
     int kv_mul     = p->n_heads / p->n_kv_heads;
+    int gs         = model->group_size;
+    bool q8        = model->is_quantized;
     float inv_sqrt_head = 1.0f / sqrtf((float)head_size);
 
-    /* 1. Copie de l'embedding du token courant dans x */
-    const float *content_row = w->token_embedding_table + (size_t)token * (size_t)dim;
-    memcpy(s->x, content_row, (size_t)dim * sizeof(float));
+    /* 1. Embedding du token courant dans x */
+    if (q8) {
+        dequantize_row_q8(s->x, &w->q_tokens, token, dim, gs);
+    } else {
+        const float *content_row = w->token_embedding_table + (size_t)token * (size_t)dim;
+        memcpy(s->x, content_row, (size_t)dim * sizeof(float));
+    }
 
     const float *cos_row = s->rope_cos + (size_t)pos * (size_t)half_head;
     const float *sin_row = s->rope_sin + (size_t)pos * (size_t)half_head;
@@ -343,16 +946,23 @@ float *llm_forward(LlmModel *model, int token, int pos)
         /* 2a. RMSNorm pré-attention */
         rmsnorm(s->xb, s->x, w->rms_att_weight + (size_t)l * (size_t)dim, dim);
 
-        /* 2b. Projections Q, K, V (K et V directement écrits dans le KV-cache) */
+        /* 2b. Projections Q, K, V */
         size_t loff = (size_t)l * (size_t)p->seq_len * (size_t)kv_dim;
         s->k = s->key_cache   + loff + (size_t)pos * (size_t)kv_dim;
         s->v = s->value_cache + loff + (size_t)pos * (size_t)kv_dim;
 
-        matmul(s->q, s->xb, w->wq + (size_t)l * (size_t)dim * (size_t)dim,    dim, dim);
-        matmul(s->k, s->xb, w->wk + (size_t)l * (size_t)dim * (size_t)kv_dim, dim, kv_dim);
-        matmul(s->v, s->xb, w->wv + (size_t)l * (size_t)dim * (size_t)kv_dim, dim, kv_dim);
+        if (q8) {
+            quantize_q8(&s->xq, s->xb, dim, gs);
+            matmul_q8(s->q, &s->xq, &w->q_wq[l], dim, dim, gs);
+            matmul_q8(s->k, &s->xq, &w->q_wk[l], dim, kv_dim, gs);
+            matmul_q8(s->v, &s->xq, &w->q_wv[l], dim, kv_dim, gs);
+        } else {
+            matmul_fp32(s->q, s->xb, w->wq + (size_t)l * (size_t)dim * (size_t)dim,    dim, dim);
+            matmul_fp32(s->k, s->xb, w->wk + (size_t)l * (size_t)dim * (size_t)kv_dim, dim, kv_dim);
+            matmul_fp32(s->v, s->xb, w->wv + (size_t)l * (size_t)dim * (size_t)kv_dim, dim, kv_dim);
+        }
 
-        /* 2c. RoPE (Rotary Positional Embeddings) sur Q et K */
+        /* 2c. RoPE sur Q et K */
         for (int i = 0; i < dim; i += 2) {
             int pair  = (i % head_size) >> 1;
             float fcr = cos_row[pair];
@@ -400,7 +1010,12 @@ float *llm_forward(LlmModel *model, int token, int pos)
         }
 
         /* 2e. Projection de sortie d'attention + connexion résiduelle */
-        matmul(s->xb2, s->xb, w->wo + (size_t)l * (size_t)dim * (size_t)dim, dim, dim);
+        if (q8) {
+            quantize_q8(&s->xq, s->xb, dim, gs);
+            matmul_q8(s->xb2, &s->xq, &w->q_wo[l], dim, dim, gs);
+        } else {
+            matmul_fp32(s->xb2, s->xb, w->wo + (size_t)l * (size_t)dim * (size_t)dim, dim, dim);
+        }
         for (int i = 0; i < dim; i++) {
             s->x[i] += s->xb2[i];
         }
@@ -409,16 +1024,27 @@ float *llm_forward(LlmModel *model, int token, int pos)
         rmsnorm(s->xb, s->x, w->rms_ffn_weight + (size_t)l * (size_t)dim, dim);
 
         /* 2g. FFN SwiGLU : w2(silu(w1(xb)) * w3(xb)) */
-        matmul(s->hb,  s->xb, w->w1 + (size_t)l * (size_t)dim * (size_t)hidden_dim, dim, hidden_dim);
-        matmul(s->hb2, s->xb, w->w3 + (size_t)l * (size_t)dim * (size_t)hidden_dim, dim, hidden_dim);
+        if (q8) {
+            quantize_q8(&s->xq, s->xb, dim, gs);
+            matmul_q8(s->hb,  &s->xq, &w->q_w1[l], dim, hidden_dim, gs);
+            matmul_q8(s->hb2, &s->xq, &w->q_w3[l], dim, hidden_dim, gs);
+        } else {
+            matmul_fp32(s->hb,  s->xb, w->w1 + (size_t)l * (size_t)dim * (size_t)hidden_dim, dim, hidden_dim);
+            matmul_fp32(s->hb2, s->xb, w->w3 + (size_t)l * (size_t)dim * (size_t)hidden_dim, dim, hidden_dim);
+        }
 
         for (int i = 0; i < hidden_dim; i++) {
             float val = s->hb[i];
-            val *= 1.0f / (1.0f + expf(-val)); /* SiLU(x) = x * sigmoid(x) */
+            val *= 1.0f / (1.0f + expf(-val));
             s->hb[i] = val * s->hb2[i];
         }
 
-        matmul(s->xb, s->hb, w->w2 + (size_t)l * (size_t)hidden_dim * (size_t)dim, hidden_dim, dim);
+        if (q8) {
+            quantize_q8(&s->hq, s->hb, hidden_dim, gs);
+            matmul_q8(s->xb, &s->hq, &w->q_w2[l], hidden_dim, dim, gs);
+        } else {
+            matmul_fp32(s->xb, s->hb, w->w2 + (size_t)l * (size_t)hidden_dim * (size_t)dim, hidden_dim, dim);
+        }
         for (int i = 0; i < dim; i++) {
             s->x[i] += s->xb[i];
         }
@@ -426,7 +1052,12 @@ float *llm_forward(LlmModel *model, int token, int pos)
 
     /* 3. RMSNorm finale + projection vers le vocabulaire */
     rmsnorm(s->x, s->x, w->rms_final_weight, dim);
-    matmul(s->logits, s->x, w->wcls, dim, p->vocab_size);
+    if (q8) {
+        quantize_q8(&s->xq, s->x, dim, gs);
+        matmul_q8(s->logits, &s->xq, &w->q_wcls, dim, p->vocab_size, gs);
+    } else {
+        matmul_fp32(s->logits, s->x, w->wcls, dim, p->vocab_size);
+    }
 
     return s->logits;
 }
@@ -437,7 +1068,6 @@ float *llm_forward(LlmModel *model, int token, int pos)
 
 static unsigned int random_u32(uint64_t *state)
 {
-    /* xorshift64* */
     *state ^= *state >> 12;
     *state ^= *state << 25;
     *state ^= *state >> 27;

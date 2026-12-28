@@ -18,9 +18,12 @@
 
 /* Emplacements de modèles testés par ordre de priorité sur la carte SD */
 static const char *const kModelCandidates[] = {
+    "sdmc:/3ds/llemon/model_q8.bin",
     "sdmc:/3ds/llemon/model_fp32.bin",
     "sdmc:/3ds/llemon/model.bin",
+    "sdmc:/3ds/mini_llm/model_q8.bin",
     "sdmc:/3ds/mini_llm/model.bin",
+    "sdmc:/3ds/llemon/stories260K_q8.bin",
     "sdmc:/3ds/llemon/stories260K.bin",
     "sdmc:/3ds/mini_llm/stories260K.bin",
 };
@@ -48,6 +51,7 @@ typedef struct {
     char         model_dir[PATH_BUF_SIZE];
     int          temp_idx;
     int          steps_idx;
+    bool         mt_enabled;
     double       last_tok_s;
     int          last_gen_tokens;
 } AppState;
@@ -138,7 +142,7 @@ static bool load_model_from_sd(AppState *app)
         console_printf_utf8(
             CONSOLE_RED "[SD] Aucun modèle trouvé.\n" CONSOLE_RESET
             "Placez sur votre carte SD dans :\n"
-            "  /3ds/llemon/model_fp32.bin\n"
+            "  /3ds/llemon/model_q8.bin (ou model_fp32.bin)\n"
             "  /3ds/llemon/tok2048.bin\n"
             "(ou stories260K.bin + tok512.bin)\n"
             "Puis appuyez sur [SELECT] pour recharger.\n\n"
@@ -194,7 +198,7 @@ static void draw_bottom_dashboard(AppState *app)
     consoleClear();
     console_utf8_reset();
 
-    console_printf_utf8(CONSOLE_CYAN "=== LLeMon v0.4 (FP32) ================" CONSOLE_RESET "\n");
+    console_printf_utf8(CONSOLE_CYAN "=== LLeMon v0.5 (Q8_0 + MT) ===========" CONSOLE_RESET "\n");
     if (app->hw.is_new3ds) {
         console_printf_utf8(CONSOLE_GREEN "New 3DS (804 MHz + 2 Mo L2)" CONSOLE_RESET "\n");
     } else {
@@ -212,6 +216,14 @@ static void draw_bottom_dashboard(AppState *app)
     if (app->model_loaded) {
         const LlmConfig *c = &app->model.config;
         console_printf_utf8("Modèle : " CONSOLE_GREEN "%s" CONSOLE_RESET "\n", app->model_name);
+        if (app->model.is_quantized) {
+            console_printf_utf8(
+                "Format : " CONSOLE_GREEN "INT8 Q8_0 (GS=%" PRId32 ")" CONSOLE_RESET " [ARMv6]\n",
+                app->model.group_size
+            );
+        } else {
+            console_printf_utf8("Format : " CONSOLE_YELLOW "FP32" CONSOLE_RESET "\n");
+        }
         console_printf_utf8(
             "Arch   : d%" PRId32 " L%" PRId32 " H%" PRId32 "/%" PRId32 " V%" PRId32 " S%" PRId32 "\n",
             c->dim, c->n_layers, c->n_heads, c->n_kv_heads, c->vocab_size, c->seq_len
@@ -234,6 +246,12 @@ static void draw_bottom_dashboard(AppState *app)
         console_printf_utf8("Temp   : " CONSOLE_YELLOW "%.1f (Top-P .9)" CONSOLE_RESET " [Haut/Bas]\n", temp);
     }
     console_printf_utf8("MaxTok : " CONSOLE_YELLOW "%-3d" CONSOLE_RESET "           [L / R]\n", steps);
+    console_printf_utf8(
+        "Threads: " CONSOLE_YELLOW "%d/%d (%s)" CONSOLE_RESET "   [Gauche/Droite]\n",
+        llm_threads_get_count(),
+        llm_threads_get_max_count(),
+        app->mt_enabled ? "Multi" : "Mono "
+    );
 
     if (app->last_gen_tokens > 0) {
         console_printf_utf8(
@@ -426,13 +444,16 @@ int main(void)
 
     AppState app;
     memset(&app, 0, sizeof(app));
-    app.temp_idx  = 2; /* 0.8 par défaut */
-    app.steps_idx = 2; /* 160 tokens par défaut */
+    app.temp_idx   = 2; /* 0.8 par défaut */
+    app.steps_idx  = 2; /* 160 tokens par défaut */
+    app.mt_enabled = true;
 
     consoleInit(GFX_TOP, &app.top_console);
     consoleInit(GFX_BOTTOM, &app.bottom_console);
 
     detect_and_configure_hardware(&app.hw);
+    llm_threads_init(app.hw.is_new3ds);
+    app.mt_enabled = (llm_threads_get_count() > 1);
     draw_top_banner(&app);
     draw_bottom_dashboard(&app);
 
@@ -458,6 +479,12 @@ int main(void)
             draw_bottom_dashboard(&app);
         } else if (kDown & KEY_DOWN) {
             app.temp_idx = (app.temp_idx - 1 + num_temps) % num_temps;
+            draw_bottom_dashboard(&app);
+        }
+
+        if (kDown & (KEY_LEFT | KEY_RIGHT)) {
+            app.mt_enabled = !app.mt_enabled;
+            llm_threads_set_enabled(app.mt_enabled);
             draw_bottom_dashboard(&app);
         }
 
@@ -497,6 +524,7 @@ int main(void)
     }
 
     unload_model(&app);
+    llm_threads_shutdown();
 
     if (app.hw.is_new3ds) {
         osSetSpeedupEnable(false);

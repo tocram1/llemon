@@ -96,8 +96,9 @@ int main(int argc, char **argv)
 
     const LlmConfig *c = &model.config;
     fprintf(stderr,
-        "[LLeMon PC] Modèle chargé : dim=%d, hidden=%d, layers=%d, heads=%d (kv=%d), vocab=%d, seq=%d, shared=%s\n"
+        "[LLeMon PC] Modèle chargé (%s, gs=%d) : dim=%d, hidden=%d, layers=%d, heads=%d (kv=%d), vocab=%d, seq=%d, shared=%s\n"
         "[LLeMon PC] Mémoire : poids=%.2f Mo, état+KV=%.2f Mo\n",
+        model.is_quantized ? "Q8_0" : "FP32", model.group_size,
         c->dim, c->hidden_dim, c->n_layers, c->n_heads, c->n_kv_heads, c->vocab_size, c->seq_len,
         model.shared_weights ? "oui" : "non",
         (double)model.weights_bytes / (1024.0 * 1024.0),

@@ -18,10 +18,10 @@ Faire tourner un Transformer de type **Llama minimaliste** (RMSNorm, RoPE, SwiGL
 - [x] **Brique 0 — Toolchain :** Configuration `devkitARM` / `libctru` et build `.3dsx`
 - [x] **Brique 1 — UI minimale 3DS :** Détection hardware, affichage console avec accents FR, saisie via `swkbd`
 - [x] **Brique 2 — Moteur d'inférence C (PC) :** Tokenizer BPE + moteur Llama FP32 validé sur Linux (`stories260K.bin`)
-- [ ] **Brique 3 — Entraînement FR/EN :** Préparation du corpus, tokenizer BPE 2 048 et entraînement PyTorch (~2M–3M params)
-- [ ] **Brique 4 — Portage 3DS (V1 FP32) :** Chargement depuis la carte SD (`sdmc:/`) et génération sur console
-- [ ] **Brique 5 — Optimisation INT8 & Multithread :** Quantification `Q8_0` et parallélisation des `matmul`
-- [ ] **Brique 6 — Packaging `.cia` :** Build installable via FBI (avec mode mémoire étendu sur Old 3DS)
+- [x] **Brique 3 — Entraînement FR/EN :** Corpus bilingue, tokenizer BPE 2 048 et entraînement PyTorch (~2,36M params)
+- [x] **Brique 4 — Portage 3DS (V1 FP32) :** Chargement SD (`sdmc:/`) et streaming temps réel (**6,8 tok/s** sur Old 3DS)
+- [x] **Brique 5 — Optimisation INT8 & Multithread :** Quantification `Q8_0` (2,40 Mo), SIMD ARMv6K (`SXTB16`/`SMLAD`) et pool de threads (**15,24 tok/s** sur Old 3DS)
+- [ ] **Brique 6 — Packaging `.cia` :** Build installable via FBI (avec mode mémoire étendu sur Old/New 3DS)
 
 ## Compilation & test
 
