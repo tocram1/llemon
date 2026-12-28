@@ -17,8 +17,6 @@ import os
 import re
 import struct
 import unicodedata
-import numpy as np
-import sentencepiece as spm
 
 
 # Caractères autorisés après normalisation (ASCII imprimable + accents français)
@@ -96,6 +94,8 @@ def is_clean_text(text: str, min_len: int = 40) -> bool:
 
 def export_sp_to_llama2c_bin(sp_model_path: str, bin_out_path: str) -> None:
     """Exporte un modèle SentencePiece (.model) vers le format binaire de source/tokenizer.c."""
+    import sentencepiece as spm
+
     sp = spm.SentencePieceProcessor(model_file=sp_model_path)
     vocab_size = sp.get_piece_size()
 
@@ -177,6 +177,9 @@ def encode_stories_to_bin(
     val_ratio: float = 0.02,
     seed: int = 42,
 ) -> None:
+    import numpy as np
+    import sentencepiece as spm
+
     sp = spm.SentencePieceProcessor(model_file=sp_model_path)
     rng = np.random.default_rng(seed)
 
@@ -208,6 +211,8 @@ def encode_stories_to_bin(
 
 
 def run_pretrain_prep(args: argparse.Namespace) -> None:
+    import sentencepiece as spm
+
     os.makedirs(args.out_dir, exist_ok=True)
     half_bytes = (args.target_mb * 1024 * 1024) // 2
 
