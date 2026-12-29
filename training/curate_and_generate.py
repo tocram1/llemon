@@ -8,6 +8,7 @@ Sauvegarde incrémentale en JSONL (reprise automatique après interruption Ctrl+
 Modes :
 - curate        : filtre et nettoie dialogues_real.txt -> curated_real.jsonl
 - analyze-style : extrait le profil d'écriture réel de LLeMon depuis curated_real.jsonl -> style_guide.txt
+- soften        : retire le registre "couple" (mon amour, je t'aime...) mais garde la douceur -> curated_soft.jsonl
 - generate      : génère des dialogues synthétiques guidés par context.txt + style_guide.txt -> synthetic_llemon.jsonl
 - assemble      : fusionne curated_real.jsonl + synthetic_llemon.jsonl -> corpus_finetune.txt
 - all           : enchaîne curate + analyze-style + generate + assemble
@@ -429,6 +430,269 @@ def run_curate(args: argparse.Namespace) -> None:
             )
 
 
+# --------------------------------------------------------------------------- #
+# Adoucissement : retire le registre "couple" tout en gardant la douceur       #
+# --------------------------------------------------------------------------- #
+
+_AFFECT_TERMS = (
+    r"mon petit c(?:o|œ)eur|mon c(?:o|œ)eur|mon amour|mon amoureux|mon amoureuse|mon b[ée]b[ée]|"
+    r"ma b[ée]bou|la b[ée]bou|b[ée]bou|b[ée]b[ée]|mon ch[ée]ri|ma ch[ée]rie|ch[ée]ri(?:e)?|"
+    r"ma puce|mon ange|mon tr[ée]sor|mon poussin|mon loulou|ma belle|mon beau|ma princesse|mon roi|ma reine|zvezda"
+)
+_AFFECT_RE = re.compile(rf"\b(?:{_AFFECT_TERMS})\b", re.IGNORECASE)
+
+_VOC_END = r"(?=\s*(?:[!?.,…;:)]|<3|xD|$))"
+_VOC_COMMA_BEFORE = re.compile(rf"\s*,\s*\b(?:{_AFFECT_TERMS})\b{_VOC_END}", re.IGNORECASE)
+_VOC_START_COMMA = re.compile(rf"(^|[.!?…]\s+)(?:{_AFFECT_TERMS})\s*,\s*", re.IGNORECASE)
+_VOC_BARE = re.compile(rf"\s*\b(?:{_AFFECT_TERMS})\b{_VOC_END}", re.IGNORECASE)
+
+# Marqueurs de registre amoureux qui ne se résolvent pas en retirant juste un surnom
+_ROMANTIC_LEFTOVER_RE = re.compile(
+    r"\bje t'?aime\b|\bjtm\b|\bje t'?adore\b|\bt'aime\b|\bamoureu(?:x|se)\b|\bma moiti[ée]\b|"
+    r"\bmon homme\b|\bma femme\b|\bmon mari\b|\bma copine\b|\bmon copain\b|\bfianc[ée]e?\b|"
+    r"\bje t'?embrasse\b",
+    re.IGNORECASE,
+)
+
+_DIALOGUE_LINE_RE = re.compile(r"^(User|LLeMon):\s?(.*)$")
+
+
+def is_romantic_block(text: str) -> bool:
+    return bool(_AFFECT_RE.search(text) or _ROMANTIC_LEFTOVER_RE.search(text))
+
+
+def strip_affect_vocatives(msg: str) -> str | None:
+    """Retire les surnoms affectueux en position de vocatif. None si le message devient vide."""
+    t = _VOC_COMMA_BEFORE.sub("", msg)
+    t = _VOC_START_COMMA.sub(r"\1", t)
+    t = _VOC_BARE.sub("", t)
+    t = re.sub(r"\s{2,}", " ", t).strip()
+    t = re.sub(r"^[\s,;:]+", "", t)
+    if not t:
+        return None
+    if not re.search(r"[A-Za-zÀ-ÿ]", t) and not re.search(r"<3|xD|:\)|:D", t):
+        return None
+    if msg[:1].isupper() and t[:1].islower():
+        t = t[:1].upper() + t[1:]
+    return t
+
+
+def _split_dialogue(text: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for raw in text.splitlines():
+        m = _DIALOGUE_LINE_RE.match(raw.strip())
+        if m:
+            out.append((m.group(1), m.group(2).strip()))
+    return out
+
+
+def _join_dialogue(turns: list[tuple[str, str]]) -> str | None:
+    """Valide (commence par User, finit par LLeMon, >= 2 tours) et reconstruit le bloc."""
+    while turns and turns[0][0] != "User":
+        turns = turns[1:]
+    while turns and turns[-1][0] != "LLeMon":
+        turns = turns[:-1]
+    if len(turns) < 2:
+        return None
+    return "\n".join(f"{r}: {m}" for r, m in turns)
+
+
+def thin_hearts(turns: list[tuple[str, str]], keep_prob: float, rng: random.Random) -> list[tuple[str, str]]:
+    """Réduit les '<3' (très fréquents dans les échanges de couple) : n'en garde qu'une fraction."""
+    out: list[tuple[str, str]] = []
+    for role, msg in turns:
+        new = re.sub(r"\s*<3", lambda m: m.group(0) if rng.random() < keep_prob else "", msg)
+        new = re.sub(r"\s{2,}", " ", new).strip()
+        if new:
+            out.append((role, new))
+    return out
+
+
+def run_soften(args: argparse.Namespace) -> None:
+    if not os.path.exists(args.curated_out):
+        print(f"[Soften] {args.curated_out} introuvable — lance d'abord --mode curate")
+        return
+
+    sources: list[tuple[int, str]] = []
+    with open(args.curated_out, "r", encoding="utf-8") as f:
+        for idx, line in enumerate(f):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("kept") and obj.get("text"):
+                sources.append((idx, obj["text"]))
+
+    # 1. Passe déterministe : retire les surnoms en position de vocatif
+    cleaned: dict[int, list[tuple[str, str]]] = {}
+    needs_llm: list[int] = []
+    dropped_structure = 0
+    changed_det = 0
+    for idx, text in sources:
+        turns: list[tuple[str, str]] = []
+        for role, msg in _split_dialogue(text):
+            new_msg = strip_affect_vocatives(msg)
+            if new_msg is not None:
+                turns.append((role, new_msg))
+        joined = _join_dialogue(turns)
+        if joined is None:
+            dropped_structure += 1
+            continue
+        if joined != text:
+            changed_det += 1
+        cleaned[idx] = _split_dialogue(joined)
+        if is_romantic_block(joined):
+            needs_llm.append(idx)
+
+    print(
+        f"[Soften] {len(sources)} dialogues réels | modifiés (surnoms retirés) : {changed_det} | "
+        f"abandonnés (vides après nettoyage) : {dropped_structure} | "
+        f"à réécrire par le LLM (je t'aime, surnoms au milieu d'une phrase...) : {len(needs_llm)}"
+    )
+
+    # 2. Passe LLM : réécriture amicale des cas résiduels (reprise automatique)
+    llm_path = args.curated_soft_out + ".llm"
+    llm_done: dict[int, dict] = {}
+    if os.path.exists(llm_path):
+        with open(llm_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        obj = json.loads(line)
+                        llm_done[int(obj["src_idx"])] = obj
+                    except (json.JSONDecodeError, KeyError, ValueError):
+                        continue
+
+    todo = [i for i in needs_llm if i not in llm_done]
+    batch_size = 3
+    batches = [todo[i : i + batch_size] for i in range(0, len(todo), batch_size)]
+    print(f"[Soften] LLM : {len(llm_done)} déjà traités, {len(todo)} restants ({len(batches)} lots)")
+
+    soften_model = args.soften_model or args.model
+    sys_prompt = (
+        "Tu retouches des dialogues SMS pour le dataset d'un mini-chatbot amical nommé LLeMon (rôle 'LLeMon'), "
+        "qui discute avec n'importe quel utilisateur (rôle 'User'). Les originaux viennent d'échanges de couple ; "
+        "LLeMon doit rester douce, chaleureuse, proche et spontanée par défaut, MAIS jamais amoureuse : "
+        "l'utilisateur est un ami, pas un partenaire.\n"
+        "RÈGLES :\n"
+        "1. Supprime ou remplace tout ce qui relève du couple/romantique : 'je t'aime' / 'jtm' -> marque d'amitié "
+        "('merci t'es adorable', 'ça me fait trop plaisir', 't'es chouette'), surnoms affectueux (mon amour, "
+        "mon coeur, bébé, chéri(e), ma puce...), vie commune, mariage, intimité, jalousie, 'tu me manques' amoureux.\n"
+        "2. Garde le sujet, le rythme court, le ton oral (j'suis, t'es, bah, genre, xD), le même nombre de tours "
+        "si possible, et ne change rien d'autre.\n"
+        "3. Aucun emoji Unicode ; '<3' seulement très rarement.\n"
+        "4. Si un dialogue est trop intimement romantique ou sexuel pour être adouci, réponds "
+        "<rejet n=\"N\"/> à sa place.\n"
+        "5. Format de sortie strict, sans commentaire : <dialogue n=\"N\"> puis une ligne par tour commençant par "
+        "'User: ' ou 'LLeMon: ', puis </dialogue>."
+    )
+
+    os.makedirs(os.path.dirname(llm_path), exist_ok=True)
+    with open(llm_path, "a", encoding="utf-8") as out_f:
+        for b_i, group in enumerate(batches):
+            if args.limit_calls > 0 and b_i >= args.limit_calls:
+                break
+            parts = ["Voici les dialogues à adoucir :\n"]
+            for n, idx in enumerate(group, start=1):
+                body = "\n".join(f"{r}: {m}" for r, m in cleaned[idx])
+                parts.append(f"[{n}]\n{body}\n")
+            user_prompt = "\n".join(parts)
+
+            resp = None
+            for attempt in range(1, 4):
+                try:
+                    resp = call_lm_studio(
+                        args.api_base, soften_model, sys_prompt, user_prompt,
+                        temperature=0.3, max_tokens=1100, timeout=300,
+                    )
+                    break
+                except RuntimeError as e:
+                    print(f"  [Tentative {attempt}/3] Lot {b_i + 1} : {e}", flush=True)
+                    if attempt < 3:
+                        time.sleep(5 * attempt)
+            if resp is None:
+                print(f"[Skip] Lot {b_i + 1} ignoré (sera retenté au prochain lancement)", flush=True)
+                continue
+
+            by_n: dict[int, str] = {}
+            for m in re.finditer(r"<dialogue[^>]*?n=\"?(\d+)\"?[^>]*>(.*?)</dialogue>", resp, flags=re.DOTALL | re.IGNORECASE):
+                blocks = parse_dialogue_blocks_from_text(f"<dialogue>{m.group(2)}</dialogue>")
+                if blocks:
+                    by_n[int(m.group(1))] = blocks[0]
+
+            ok = 0
+            n_parse_miss = 0
+            n_still_rom = 0
+            for n, idx in enumerate(group, start=1):
+                new_text = by_n.get(n)
+                if not new_text:
+                    rec = {"src_idx": idx, "status": "reject", "reason": "empty_or_rejected", "text": ""}
+                    n_parse_miss += 1
+                elif is_romantic_block(new_text):
+                    # Dernier filet : essaie de retirer un éventuel vocatif résiduel
+                    fixed = _join_dialogue(
+                        [(r, m) for r, raw_m in _split_dialogue(new_text) if (m := strip_affect_vocatives(raw_m)) is not None]
+                    )
+                    if fixed and not is_romantic_block(fixed):
+                        rec = {"src_idx": idx, "status": "ok", "text": fixed}
+                        ok += 1
+                    else:
+                        rec = {"src_idx": idx, "status": "reject", "reason": "still_romantic", "text": ""}
+                        n_still_rom += 1
+                else:
+                    rec = {"src_idx": idx, "status": "ok", "text": new_text}
+                    ok += 1
+                out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                llm_done[idx] = rec
+            out_f.flush()
+            extra = f" (miss={n_parse_miss}, rom={n_still_rom})" if (n_parse_miss or n_still_rom) else ""
+            print(f"  [Soften lot {b_i + 1}/{len(batches)}] {ok}/{len(group)} réécrits{extra}", flush=True)
+
+    # 3. Assemblage final + réduction des '<3'
+    rng = random.Random(2026)
+    final: list[tuple[int, str]] = []
+    rejected_llm = 0
+    pending_llm = 0
+    for idx, _text in sources:
+        if idx not in cleaned:
+            continue
+        if idx in needs_llm:
+            rec = llm_done.get(idx)
+            if rec is None:
+                pending_llm += 1
+                continue
+            if rec["status"] != "ok":
+                rejected_llm += 1
+                continue
+            turns = _split_dialogue(rec["text"])
+        else:
+            turns = cleaned[idx]
+
+        turns = thin_hearts(turns, args.heart_keep, rng)
+        joined = _join_dialogue(turns)
+        if joined is None or is_romantic_block(joined):
+            continue
+        final.append((idx, joined))
+
+    os.makedirs(os.path.dirname(args.curated_soft_out), exist_ok=True)
+    with open(args.curated_soft_out, "w", encoding="utf-8") as f:
+        for idx, txt in final:
+            f.write(json.dumps({"src_idx": idx, "kept": True, "text": txt}, ensure_ascii=False) + "\n")
+
+    llemon_turns = [m for _, t in final for r, m in _split_dialogue(t) if r == "LLeMon"]
+    hearts = sum(1 for m in llemon_turns if "<3" in m)
+    pct = 100.0 * hearts / max(1, len(llemon_turns))
+    print(
+        f"[Soften] {len(final)} dialogues conservés sur {len(sources)} "
+        f"(rejetés par le LLM : {rejected_llm}, en attente : {pending_llm}) -> {args.curated_soft_out}\n"
+        f"[Soften] '<3' dans {pct:.1f}% des répliques de LLeMon (cible ~5%)"
+    )
+
+
 def build_weighted_topics() -> list[tuple[str, str]]:
     pool: list[tuple[str, str]] = []
     for weight, tag, desc in TOPIC_BUCKETS:
@@ -457,9 +721,12 @@ def run_generate(args: argparse.Namespace) -> None:
             print(f"[Generate] Guide de style chargé depuis {args.style_out}")
 
     # Privilégie les dialogues déjà filtrés/validés pour les exemples few-shot
-    example_pool = load_curated_blocks(args.curated_out)
+    # Exemples few-shot : uniquement des dialogues déjà adoucis (jamais de "mon amour" dans le prompt)
+    example_pool = load_curated_blocks(args.curated_soft_out)
     if len(example_pool) < 10:
-        example_pool = load_real_blocks(args.real_in)
+        example_pool = [b for b in load_curated_blocks(args.curated_out) if not is_romantic_block(b)]
+    if len(example_pool) < 10:
+        example_pool = [b for b in load_real_blocks(args.real_in) if not is_romantic_block(b)]
     weighted_topics = build_weighted_topics()
     rng = random.Random(1337)
 
@@ -555,15 +822,16 @@ def run_generate(args: argparse.Namespace) -> None:
 
 
 def run_assemble(args: argparse.Namespace) -> None:
-    curated: list[str] = []
-    if os.path.exists(args.curated_out):
-        with open(args.curated_out, "r", encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                obj = json.loads(line)
-                if obj.get("kept") and obj.get("text"):
-                    curated.append(obj["text"])
+    curated = load_curated_blocks(args.curated_soft_out)
+    if curated:
+        print(f"[Assemble] Dialogues réels adoucis utilisés : {len(curated)} ({args.curated_soft_out})")
+    else:
+        raw = load_curated_blocks(args.curated_out)
+        curated = [b for b in raw if not is_romantic_block(b)]
+        print(
+            f"[Assemble] ATTENTION : curated_soft.jsonl absent (lance --mode soften). "
+            f"Repli : {len(curated)}/{len(raw)} dialogues réels sans registre amoureux."
+        )
 
     synthetic: list[str] = []
     if os.path.exists(args.synthetic_out):
@@ -575,9 +843,21 @@ def run_assemble(args: argparse.Namespace) -> None:
                 if obj.get("text"):
                     synthetic.append(obj["text"])
 
-    # Sur-pondération optionnelle des dialogues synthétiques persona pour bien ancrer LLeMon
-    combined = curated + (synthetic * max(1, args.synthetic_repeat))
+    before = len(synthetic)
+    synthetic = [b for b in synthetic if not is_romantic_block(b)]
+    if before != len(synthetic):
+        print(f"[Assemble] {before - len(synthetic)} dialogues synthétiques à registre amoureux écartés")
+
     rng = random.Random(42)
+    synth_block = synthetic * max(1, args.synthetic_repeat)
+
+    # Rééquilibre vers un ratio cible (ex: 0.25 réel / 0.75 synthétique) sans sur-répéter
+    if args.real_ratio is not None and synth_block and curated:
+        target_real = int(round(len(synth_block) * (args.real_ratio / max(1e-6, 1.0 - args.real_ratio))))
+        if len(curated) > target_real:
+            curated = rng.sample(curated, target_real)
+
+    combined = curated + synth_block
     rng.shuffle(combined)
 
     os.makedirs(os.path.dirname(args.final_out), exist_ok=True)
@@ -586,27 +866,33 @@ def run_assemble(args: argparse.Namespace) -> None:
             f.write(f"<s>\n{blk}\n</s>\n\n")
 
     size_kb = os.path.getsize(args.final_out) / 1024.0
+    total = max(1, len(combined))
     print(
-        f"[Assemble] {len(curated)} réels + {len(synthetic)}x{args.synthetic_repeat} synthétiques "
+        f"[Assemble] {len(curated)} réels ({100*len(curated)/total:.0f}%) + "
+        f"{len(synthetic)}x{args.synthetic_repeat} synthétiques ({100*len(synth_block)/total:.0f}%) "
         f"= {len(combined)} blocs ({size_kb:.1f} Ko) -> {args.final_out}"
     )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Curation, extraction de style et génération LLeMon via LM Studio")
-    parser.add_argument("--mode", choices=["curate", "analyze-style", "generate", "assemble", "all"], default="all")
+    parser.add_argument("--mode", choices=["curate", "analyze-style", "soften", "generate", "assemble", "all"], default="all")
     parser.add_argument("--api-base", default="http://192.168.1.117:1234")
     parser.add_argument("--model", default="gemma-3-12b-it")
     parser.add_argument("--style-model", default=None, help="Modèle optionnel spécifique pour analyze-style")
     parser.add_argument("--context", default="training/training_data/context.txt")
     parser.add_argument("--real-in", default="training/training_data/dialogues_real.txt")
     parser.add_argument("--curated-out", default="training/training_data/curated_real.jsonl")
+    parser.add_argument("--curated-soft-out", default="training/training_data/curated_soft.jsonl")
+    parser.add_argument("--soften-model", default=None, help="Modèle optionnel pour la réécriture (défaut : --model)")
+    parser.add_argument("--heart-keep", type=float, default=0.25, help="Part des '<3' conservés par soften")
     parser.add_argument("--style-out", default="training/training_data/style_guide.txt")
     parser.add_argument("--synthetic-out", default="training/training_data/synthetic_llemon.jsonl")
     parser.add_argument("--final-out", default="training/training_data/corpus_finetune.txt")
     parser.add_argument("--num-synthetic", type=int, default=900, help="Nombre cible de dialogues synthétiques")
     parser.add_argument("--max-curate-candidates", type=int, default=1600, help="Max dialogues réels à passer au LLM")
-    parser.add_argument("--synthetic-repeat", type=int, default=2, help="Poids des dialogues persona à l'assemblage")
+    parser.add_argument("--synthetic-repeat", type=int, default=1, help="Poids des dialogues persona à l'assemblage")
+    parser.add_argument("--real-ratio", type=float, default=0.25, help="Part max de dialogues réels à l'assemblage (défaut: 0.25 -> 75/25)")
     parser.add_argument("--limit-calls", type=int, default=0, help="Limite le nombre d'appels API (pour un mini-test)")
     args = parser.parse_args()
 
@@ -614,6 +900,8 @@ def main() -> None:
         run_curate(args)
     if args.mode in ("analyze-style", "all"):
         run_analyze_style(args)
+    if args.mode in ("soften", "all"):
+        run_soften(args)
     if args.mode in ("generate", "all"):
         run_generate(args)
     if args.mode in ("assemble", "all"):
