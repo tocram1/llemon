@@ -53,6 +53,7 @@ typedef struct {
     int          steps_idx;
     bool         mt_enabled;
     bool         chat_mode;
+    int          ctx_pos;
     double       last_tok_s;
     int          last_gen_tokens;
 } AppState;
@@ -111,8 +112,17 @@ static void extract_dir_and_name(const char *full_path, char *dir_out, size_t di
     }
 }
 
+static void reset_conversation(AppState *app)
+{
+    app->ctx_pos = 0;
+    if (app->model_loaded) {
+        llm_reset_cache(&app->model);
+    }
+}
+
 static void unload_model(AppState *app)
 {
+    app->ctx_pos = 0;
     if (app->model_loaded) {
         tokenizer_free(&app->tokenizer);
         llm_free(&app->model);
@@ -243,6 +253,12 @@ static void draw_bottom_dashboard(AppState *app)
         "Mode   : " CONSOLE_GREEN "%-14s" CONSOLE_RESET "   [B menu]\n",
         app->chat_mode ? "Chat LLeMon" : "Complétion"
     );
+    if (app->model_loaded && app->chat_mode) {
+        console_printf_utf8(
+            "Ctx    : " CONSOLE_CYAN "%3d/%-3" PRId32 " tok" CONSOLE_RESET "  [X nouv. fil]\n",
+            app->ctx_pos, app->model.config.seq_len
+        );
+    }
     float temp = kTempPresets[app->temp_idx];
     int steps  = kStepPresets[app->steps_idx];
     if (temp <= 0.0f) {
@@ -268,7 +284,7 @@ static void draw_bottom_dashboard(AppState *app)
     console_printf_utf8("---------------------------------------\n");
     console_printf_utf8("[A] Parler à LLeMon / Prompt\n");
     console_printf_utf8("[Y] Générer libre  [B] Mode/Stop\n");
-    console_printf_utf8("[X] Effacer haut   [SEL] Recharger SD\n");
+    console_printf_utf8("[X] Nouv. fil/Eff. [SEL] Recharger SD\n");
     console_printf_utf8("[START] Quitter\n");
 
     consoleSelect(&app->top_console);
@@ -349,10 +365,17 @@ static void run_generation(AppState *app, const char *prompt)
     }
 
     bool is_chat_turn = (app->chat_mode && prompt[0] != '\0');
+    bool is_followup  = (is_chat_turn && app->ctx_pos > 0);
+    bool auto_reset   = false;
     char formatted_prompt[PROMPT_BUF_SIZE + 32];
     const char *effective_prompt = prompt;
+
     if (is_chat_turn) {
-        snprintf(formatted_prompt, sizeof(formatted_prompt), "User: %s\nLLeMon:", prompt);
+        snprintf(
+            formatted_prompt, sizeof(formatted_prompt),
+            is_followup ? "\nUser: %s\nLLeMon:" : "User: %s\nLLeMon:",
+            prompt
+        );
         effective_prompt = formatted_prompt;
     }
 
@@ -366,7 +389,7 @@ static void run_generation(AppState *app, const char *prompt)
     }
 
     int num_prompt_tokens = 0;
-    if (tokenizer_encode(&app->tokenizer, effective_prompt, true, false, prompt_tokens, max_prompt_tokens, &num_prompt_tokens) != 0 ||
+    if (tokenizer_encode(&app->tokenizer, effective_prompt, !is_followup, false, prompt_tokens, max_prompt_tokens, &num_prompt_tokens) != 0 ||
         num_prompt_tokens < 1) {
         free(prompt_tokens);
         llm_sampler_free(&sampler);
@@ -375,10 +398,38 @@ static void run_generation(AppState *app, const char *prompt)
         return;
     }
 
-    llm_reset_cache(&app->model);
+    /* Si le contexte multi-tours est trop plein pour ce tour + une réponse, on repart sur un fil neuf */
+    if (is_followup && (app->ctx_pos + num_prompt_tokens + 8 >= c->seq_len)) {
+        reset_conversation(app);
+        is_followup = false;
+        auto_reset  = true;
+        snprintf(formatted_prompt, sizeof(formatted_prompt), "User: %s\nLLeMon:", prompt);
+        if (tokenizer_encode(&app->tokenizer, formatted_prompt, true, false, prompt_tokens, max_prompt_tokens, &num_prompt_tokens) != 0 ||
+            num_prompt_tokens < 1) {
+            free(prompt_tokens);
+            llm_sampler_free(&sampler);
+            consoleSelect(&app->top_console);
+            console_printf_utf8(CONSOLE_RED "[Erreur] Échec de la tokenisation.\n" CONSOLE_RESET);
+            return;
+        }
+    }
+
+    if (!is_followup) {
+        reset_conversation(app);
+    }
+
+    int start_pos   = app->ctx_pos;
+    int prompt_end  = start_pos + num_prompt_tokens;
+    int turn_limit  = start_pos + num_prompt_tokens + max_steps;
+    if (turn_limit > c->seq_len) {
+        turn_limit = c->seq_len;
+    }
 
     consoleSelect(&app->top_console);
     console_utf8_reset();
+    if (auto_reset) {
+        console_printf_utf8(CONSOLE_MAGENTA "[Mémoire pleine -> nouveau fil]\n" CONSOLE_RESET);
+    }
     if (is_chat_turn) {
         console_printf_utf8(CONSOLE_CYAN "Vous : " CONSOLE_RESET "%s\n", prompt);
         console_printf_utf8(CONSOLE_YELLOW "LLeMon : " CONSOLE_RESET);
@@ -394,11 +445,12 @@ static void run_generation(AppState *app, const char *prompt)
     osTickCounterStart(&total_tc);
 
     int token = prompt_tokens[0];
-    int pos   = 0;
+    int pos   = start_pos;
+    int filled_pos = start_pos;
     bool stopped_by_user = false;
     bool first_reply_piece = true;
 
-    while (pos < max_steps) {
+    while (pos < turn_limit) {
         if (!aptMainLoop()) {
             stopped_by_user = true;
             break;
@@ -414,22 +466,24 @@ static void run_generation(AppState *app, const char *prompt)
         if (!logits) {
             break;
         }
+        filled_pos = pos + 1;
 
         int next;
-        if (pos < num_prompt_tokens - 1) {
-            next = prompt_tokens[pos + 1];
+        int prompt_idx = pos - start_pos;
+        if (prompt_idx < num_prompt_tokens - 1) {
+            next = prompt_tokens[prompt_idx + 1];
         } else {
             next = llm_sample(&sampler, logits);
         }
         pos++;
 
-        if (pos >= num_prompt_tokens && (next == 1 || next == 2)) {
+        if (pos >= prompt_end && (next == 1 || next == 2)) {
             break;
         }
 
         const char *piece = tokenizer_decode(&app->tokenizer, token, next);
         if (is_chat_turn) {
-            if (pos >= num_prompt_tokens) {
+            if (pos >= prompt_end) {
                 const char *nl = strchr(piece, '\n');
                 if (nl) {
                     char head[128];
@@ -463,16 +517,23 @@ static void run_generation(AppState *app, const char *prompt)
         token = next;
     }
 
+    int gen_tokens = pos - start_pos;
+    if (is_chat_turn && !stopped_by_user && filled_pos < c->seq_len) {
+        app->ctx_pos = filled_pos;
+    } else {
+        app->ctx_pos = 0;
+    }
+
     osTickCounterUpdate(&total_tc);
     double elapsed_s = osTickCounterRead(&total_tc) / 1000.0;
-    double tok_s = (elapsed_s > 0.0 && pos > 0) ? ((double)pos / elapsed_s) : 0.0;
+    double tok_s = (elapsed_s > 0.0 && gen_tokens > 0) ? ((double)gen_tokens / elapsed_s) : 0.0;
 
-    app->last_gen_tokens = pos;
+    app->last_gen_tokens = gen_tokens;
     app->last_tok_s      = tok_s;
 
     console_printf_utf8(
-        "\n" CONSOLE_CYAN "[%d tok | %.2f tok/s | %.2f s%s]" CONSOLE_RESET "\n\n",
-        pos, tok_s, elapsed_s,
+        "\n" CONSOLE_CYAN "[%d tok | ctx %d/%" PRId32 " | %.2f tok/s | %.2f s%s]" CONSOLE_RESET "\n\n",
+        gen_tokens, app->ctx_pos, c->seq_len, tok_s, elapsed_s,
         stopped_by_user ? " | stop" : ""
     );
 
@@ -543,11 +604,14 @@ int main(void)
 
         if (kDown & KEY_B) {
             app.chat_mode = !app.chat_mode;
+            reset_conversation(&app);
             draw_bottom_dashboard(&app);
         }
 
         if (kDown & KEY_X) {
+            reset_conversation(&app);
             draw_top_banner(&app);
+            draw_bottom_dashboard(&app);
         }
 
         if (kDown & KEY_SELECT) {
