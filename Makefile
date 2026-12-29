@@ -130,7 +130,7 @@ ifneq ($(ROMFS),)
 	export _3DSXFLAGS += --romfs=$(CURDIR)/$(ROMFS)
 endif
 
-.PHONY: all clean run
+.PHONY: all clean run cia
 
 all: $(BUILD)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
@@ -138,12 +138,22 @@ all: $(BUILD)
 $(BUILD):
 	@mkdir -p $@
 
+cia: all
+	@if [ -f packaging/audio.wav ]; then \
+		bannertool makebanner -i packaging/banner.png -a packaging/audio.wav -o $(BUILD)/banner.bnr; \
+	else \
+		python3 -c "import wave; w=wave.open('$(BUILD)/silent.wav','wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(32000); w.writeframes(b'\x00'*16000); w.close()"; \
+		bannertool makebanner -i packaging/banner.png -a $(BUILD)/silent.wav -o $(BUILD)/banner.bnr; \
+	fi
+	bannertool makesmdh -s "$(APP_TITLE)" -l "$(APP_DESCRIPTION)" -p "$(APP_AUTHOR)" -i packaging/icon.png -o $(BUILD)/icon.icn
+	makerom -f cia -o $(TARGET).cia -elf $(TARGET).elf -rsf packaging/llemon.rsf -icon $(BUILD)/icon.icn -banner $(BUILD)/banner.bnr -DAPP_ENCRYPTED=false
+
 run: all
 	$(DEVKITPRO)/tools/bin/3dslink $(TARGET).3dsx
 
 clean:
 	@echo clean ...
-	@rm -fr $(BUILD) $(PC_BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf $(TARGET).lst
+	@rm -fr $(BUILD) $(PC_BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf $(TARGET).lst $(TARGET).cia
 
 #---------------------------------------------------------------------------------
 else

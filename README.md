@@ -21,7 +21,7 @@ Faire tourner un Transformer de type **Llama minimaliste** (RMSNorm, RoPE, SwiGL
 - [x] **Brique 3 — Entraînement FR/EN :** Corpus bilingue, tokenizer BPE 2 048 et entraînement PyTorch (~2,36M params)
 - [x] **Brique 4 — Portage 3DS (V1 FP32) :** Chargement SD (`sdmc:/`) et streaming temps réel (**6,8 tok/s** sur Old 3DS)
 - [x] **Brique 5 — Optimisation INT8 & Multithread :** Quantification `Q8_0` (2,40 Mo), SIMD ARMv6K (`SXTB16`/`SMLAD`) et pool de threads (**15,24 tok/s** sur Old 3DS)
-- [ ] **Brique 6 — Packaging `.cia` :** Build installable via FBI (avec mode mémoire étendu sur Old/New 3DS)
+- [x] **Brique 6 — Packaging `.cia` :** Package `3ds-llm.cia` via `makerom`/`bannertool` (`SystemMode: 96MB` / `SystemModeExt: 178MB` / `Core2`)
 
 ## Compilation & test
 
@@ -29,13 +29,15 @@ Faire tourner un Transformer de type **Llama minimaliste** (RMSNorm, RoPE, SwiGL
 
 ```bash
 make pc
-./build_pc/llemon_pc models/stories260K.bin -z models/tok512.bin -i "Once upon a time" -t 0.8 -p 0.9
+./build_pc/llemon_pc models/model_q8.bin -z models/tok2048.bin -i "Il était une fois" -t 0.7 -p 0.9
 ```
 
 ### Version Nintendo 3DS (`devkitARM` + `3ds-dev`)
 
 ```bash
 make
+# Build du package .cia installable via FBI (nécessite makerom + bannertool) :
+make cia
 # Envoi en Wi-Fi vers Homebrew Launcher (NetLoader) :
 make run
 ```
