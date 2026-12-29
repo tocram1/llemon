@@ -129,8 +129,11 @@ def call_lm_studio(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Échec appel LM Studio : {exc}") from exc
     content = body["choices"][0]["message"]["content"]
     # Au cas où un modèle type Qwen glisse un bloc <think>...</think>
     content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
@@ -276,7 +279,7 @@ def run_analyze_style(args: argparse.Namespace) -> None:
     quant_summary = compute_quantitative_style_stats(blocks)
 
     rng = random.Random(42)
-    sample_blocks = rng.sample(blocks, k=min(45, len(blocks)))
+    sample_blocks = rng.sample(blocks, k=min(20, len(blocks)))
     sample_text = "\n\n".join(f"<dialogue>\n{b}\n</dialogue>" for b in sample_blocks)
 
     style_model = args.style_model or args.model
@@ -304,7 +307,8 @@ def run_analyze_style(args: argparse.Namespace) -> None:
 
     t0 = time.time()
     guide_llm = call_lm_studio(
-        args.api_base, style_model, sys_prompt, user_prompt, temperature=0.3, max_tokens=900
+        args.api_base, style_model, sys_prompt, user_prompt,
+        temperature=0.3, max_tokens=700, timeout=360,
     )
     dt = time.time() - t0
 
@@ -386,13 +390,21 @@ def run_curate(args: argparse.Namespace) -> None:
             user_prompt = "\n".join(prompt_parts)
 
             t0 = time.time()
-            try:
-                resp = call_lm_studio(
-                    args.api_base, args.model, sys_prompt, user_prompt, temperature=0.3, max_tokens=1000
-                )
-            except urllib.error.URLError as e:
-                print(f"[Erreur API] Lot {b_idx}: {e}")
-                break
+            resp = None
+            for attempt in range(1, 4):
+                try:
+                    resp = call_lm_studio(
+                        args.api_base, args.model, sys_prompt, user_prompt,
+                        temperature=0.3, max_tokens=1000, timeout=300,
+                    )
+                    break
+                except RuntimeError as e:
+                    print(f"  [Tentative {attempt}/3] Lot {b_idx + 1} : {e}", flush=True)
+                    if attempt < 3:
+                        time.sleep(5 * attempt)
+            if resp is None:
+                print(f"[Skip] Lot {b_idx + 1} ignoré après 3 échecs (on continue !)", flush=True)
+                continue
 
             extracted = (
                 []
@@ -512,13 +524,21 @@ def run_generate(args: argparse.Namespace) -> None:
             )
 
             t0 = time.time()
-            try:
-                resp = call_lm_studio(
-                    args.api_base, args.model, sys_prompt, user_prompt, temperature=0.85, max_tokens=1100
-                )
-            except urllib.error.URLError as e:
-                print(f"[Erreur API] {e}")
-                break
+            resp = None
+            for attempt in range(1, 4):
+                try:
+                    resp = call_lm_studio(
+                        args.api_base, args.model, sys_prompt, user_prompt,
+                        temperature=0.85, max_tokens=1100, timeout=300,
+                    )
+                    break
+                except RuntimeError as e:
+                    print(f"  [Tentative {attempt}/3] Gen #{calls_done + 1} : {e}", flush=True)
+                    if attempt < 3:
+                        time.sleep(5 * attempt)
+            if resp is None:
+                print(f"[Skip] Gen #{calls_done + 1} ignoré après 3 échecs (on continue !)", flush=True)
+                continue
 
             calls_done += 1
             blocks = parse_dialogue_blocks_from_text(resp)
