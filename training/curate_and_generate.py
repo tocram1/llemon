@@ -775,7 +775,12 @@ def run_generate(args: argparse.Namespace) -> None:
 
             topic_tag, topic_desc = rng.choice(weighted_topics)
             style_examples = ""
-            if example_pool:
+            if topic_tag == "english_bilingual_chat":
+                style_examples = (
+                    "\nCRITICAL: Write BOTH 'User:' and 'LLeMon:' lines 100% in natural, simple ENGLISH "
+                    "(zero French words!). Keep turns short, warm and casual.\n"
+                )
+            elif example_pool:
                 picks = rng.sample(example_pool, k=min(3, len(example_pool)))
                 ex_str = "\n\n".join(picks)
                 style_examples = (
