@@ -42,6 +42,9 @@ endif
 export APP_TITLE       := LLeMon
 export APP_DESCRIPTION := Mini-LLM bilingue FR/EN embarqué sur Nintendo 3DS
 export APP_AUTHOR      := Anchorwave
+APP_VERSION_MAJOR      := 0
+APP_VERSION_MINOR      := 5
+APP_VERSION_MICRO      := 0
 
 TOPDIR ?= $(CURDIR)
 include $(DEVKITARM)/3ds_rules
@@ -146,7 +149,7 @@ cia: all
 		bannertool makebanner -i packaging/banner.png -a $(BUILD)/silent.wav -o $(BUILD)/banner.bnr; \
 	fi
 	bannertool makesmdh -s "$(APP_TITLE)" -l "$(APP_DESCRIPTION)" -p "$(APP_AUTHOR)" -i packaging/icon.png -o $(BUILD)/icon.icn
-	makerom -f cia -o $(TARGET).cia -elf $(TARGET).elf -rsf packaging/llemon.rsf -icon $(BUILD)/icon.icn -banner $(BUILD)/banner.bnr -DAPP_ENCRYPTED=false
+	makerom -f cia -o $(TARGET).cia -elf $(TARGET).elf -rsf packaging/llemon.rsf -desc SDApp:5 -icon $(BUILD)/icon.icn -banner $(BUILD)/banner.bnr -major $(APP_VERSION_MAJOR) -minor $(APP_VERSION_MINOR) -micro $(APP_VERSION_MICRO) -DAPP_ENCRYPTED=false
 
 run: all
 	$(DEVKITPRO)/tools/bin/3dslink $(TARGET).3dsx

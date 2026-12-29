@@ -52,6 +52,7 @@ typedef struct {
     int          temp_idx;
     int          steps_idx;
     bool         mt_enabled;
+    bool         chat_mode;
     double       last_tok_s;
     int          last_gen_tokens;
 } AppState;
@@ -238,6 +239,10 @@ static void draw_bottom_dashboard(AppState *app)
     }
 
     console_printf_utf8("---------------------------------------\n");
+    console_printf_utf8(
+        "Mode   : " CONSOLE_GREEN "%-14s" CONSOLE_RESET "   [B menu]\n",
+        app->chat_mode ? "Chat LLeMon" : "Complétion"
+    );
     float temp = kTempPresets[app->temp_idx];
     int steps  = kStepPresets[app->steps_idx];
     if (temp <= 0.0f) {
@@ -261,11 +266,9 @@ static void draw_bottom_dashboard(AppState *app)
     }
 
     console_printf_utf8("---------------------------------------\n");
-    console_printf_utf8("[A] Saisir un prompt (clavier)\n");
-    console_printf_utf8("[Y] Générer sans prompt\n");
-    console_printf_utf8("[B] Stopper la génération\n");
-    console_printf_utf8("[X] Effacer l'écran du haut\n");
-    console_printf_utf8("[SELECT] Recharger depuis la SD\n");
+    console_printf_utf8("[A] Parler à LLeMon / Prompt\n");
+    console_printf_utf8("[Y] Générer libre  [B] Mode/Stop\n");
+    console_printf_utf8("[X] Effacer haut   [SEL] Recharger SD\n");
     console_printf_utf8("[START] Quitter\n");
 
     consoleSelect(&app->top_console);
@@ -345,7 +348,15 @@ static void run_generation(AppState *app, const char *prompt)
         return;
     }
 
-    int max_prompt_tokens = (int)strlen(prompt) + 4;
+    bool is_chat_turn = (app->chat_mode && prompt[0] != '\0');
+    char formatted_prompt[PROMPT_BUF_SIZE + 32];
+    const char *effective_prompt = prompt;
+    if (is_chat_turn) {
+        snprintf(formatted_prompt, sizeof(formatted_prompt), "User: %s\nLLeMon:", prompt);
+        effective_prompt = formatted_prompt;
+    }
+
+    int max_prompt_tokens = (int)strlen(effective_prompt) + 4;
     int *prompt_tokens = (int *)malloc((size_t)max_prompt_tokens * sizeof(int));
     if (!prompt_tokens) {
         llm_sampler_free(&sampler);
@@ -355,7 +366,7 @@ static void run_generation(AppState *app, const char *prompt)
     }
 
     int num_prompt_tokens = 0;
-    if (tokenizer_encode(&app->tokenizer, prompt, true, false, prompt_tokens, max_prompt_tokens, &num_prompt_tokens) != 0 ||
+    if (tokenizer_encode(&app->tokenizer, effective_prompt, true, false, prompt_tokens, max_prompt_tokens, &num_prompt_tokens) != 0 ||
         num_prompt_tokens < 1) {
         free(prompt_tokens);
         llm_sampler_free(&sampler);
@@ -368,12 +379,16 @@ static void run_generation(AppState *app, const char *prompt)
 
     consoleSelect(&app->top_console);
     console_utf8_reset();
-    if (prompt[0] != '\0') {
+    if (is_chat_turn) {
+        console_printf_utf8(CONSOLE_CYAN "Vous : " CONSOLE_RESET "%s\n", prompt);
+        console_printf_utf8(CONSOLE_YELLOW "LLeMon : " CONSOLE_RESET);
+    } else if (prompt[0] != '\0') {
         console_printf_utf8(CONSOLE_GREEN "> " CONSOLE_RESET);
     } else {
         console_printf_utf8(CONSOLE_MAGENTA "[Libre] " CONSOLE_RESET);
     }
     gfxFlushBuffers();
+    gfxSwapBuffers();
 
     TickCounter total_tc;
     osTickCounterStart(&total_tc);
@@ -381,6 +396,7 @@ static void run_generation(AppState *app, const char *prompt)
     int token = prompt_tokens[0];
     int pos   = 0;
     bool stopped_by_user = false;
+    bool first_reply_piece = true;
 
     while (pos < max_steps) {
         if (!aptMainLoop()) {
@@ -412,9 +428,37 @@ static void run_generation(AppState *app, const char *prompt)
         }
 
         const char *piece = tokenizer_decode(&app->tokenizer, token, next);
-        safe_print_piece(piece);
-        gfxFlushBuffers();
-        gfxSwapBuffers();
+        if (is_chat_turn) {
+            if (pos >= num_prompt_tokens) {
+                const char *nl = strchr(piece, '\n');
+                if (nl) {
+                    char head[128];
+                    size_t hlen = (size_t)(nl - piece);
+                    if (hlen > 0 && hlen < sizeof(head)) {
+                        memcpy(head, piece, hlen);
+                        head[hlen] = '\0';
+                        const char *p = (first_reply_piece && head[0] == ' ') ? (head + 1) : head;
+                        safe_print_piece(p);
+                        gfxFlushBuffers();
+                        gfxSwapBuffers();
+                    }
+                    break;
+                }
+                if (first_reply_piece) {
+                    if (piece[0] == ' ') {
+                        piece++;
+                    }
+                    first_reply_piece = false;
+                }
+                safe_print_piece(piece);
+                gfxFlushBuffers();
+                gfxSwapBuffers();
+            }
+        } else {
+            safe_print_piece(piece);
+            gfxFlushBuffers();
+            gfxSwapBuffers();
+        }
 
         token = next;
     }
@@ -444,9 +488,10 @@ int main(void)
 
     AppState app;
     memset(&app, 0, sizeof(app));
-    app.temp_idx   = 2; /* 0.8 par défaut */
+    app.temp_idx   = 1; /* 0.5 par défaut : idéal pour des réponses chat cohérentes à 2,36M params */
     app.steps_idx  = 2; /* 160 tokens par défaut */
     app.mt_enabled = true;
+    app.chat_mode  = true;
 
     consoleInit(GFX_TOP, &app.top_console);
     consoleInit(GFX_BOTTOM, &app.bottom_console);
@@ -493,6 +538,11 @@ int main(void)
             draw_bottom_dashboard(&app);
         } else if (kDown & KEY_L) {
             app.steps_idx = (app.steps_idx - 1 + num_steps) % num_steps;
+            draw_bottom_dashboard(&app);
+        }
+
+        if (kDown & KEY_B) {
+            app.chat_mode = !app.chat_mode;
             draw_bottom_dashboard(&app);
         }
 

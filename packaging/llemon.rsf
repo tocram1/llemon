@@ -1,5 +1,6 @@
 # Configuration RSF makerom pour LLeMon (.cia installable via FBI)
-# Débloque 96 Mo de RAM sur Old 3DS (SystemMode) et 178 Mo + 804 MHz + L2 sur New 3DS (SystemModeExt)
+# Mode retail standard : 64 Mo sur Old 3DS (lancement instantané + swkbd OK)
+# et 124 Mo + 804 MHz + L2 + Core 2 sur New 3DS (SystemModeExt: 124MB)
 
 BasicInfo:
   Title                   : "LLeMon"
@@ -52,11 +53,11 @@ AccessControlInfo:
   RunnableOnSleep         : false
   SpecialMemoryArrange    : true
 
-  # Modes mémoire étendus & boost New 3DS
+  # Modes mémoire retail (compatibles swkbd) & boost New 3DS
   MemoryType              : Application
   HandleTableSize         : 0x200
-  SystemMode              : 96MB
-  SystemModeExt           : 178MB
+  SystemMode              : 64MB
+  SystemModeExt           : 124MB
   CpuSpeed                : 804MHz
   EnableL2Cache           : true
   CanAccessCore2          : true
