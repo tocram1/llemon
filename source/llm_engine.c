@@ -1163,6 +1163,7 @@ int llm_sampler_init(
     sampler->vocab_size  = vocab_size;
     sampler->temperature = temperature;
     sampler->topp        = topp;
+    sampler->rep_penalty = 1.0f;
     sampler->rng_state   = (seed != 0) ? seed : 1337ULL;
     sampler->probindex   = (LlmProbIndex *)malloc((size_t)vocab_size * sizeof(LlmProbIndex));
 
@@ -1170,6 +1171,59 @@ int llm_sampler_init(
         return -1;
     }
     return 0;
+}
+
+void llm_sampler_set_rep_penalty(LlmSampler *sampler, float penalty)
+{
+    if (!sampler) {
+        return;
+    }
+    sampler->rep_penalty = (penalty >= 1.0f) ? penalty : 1.0f;
+}
+
+void llm_sampler_record_token(LlmSampler *sampler, int token)
+{
+    if (!sampler || token < 0 || token >= sampler->vocab_size) {
+        return;
+    }
+    sampler->recent_tokens[sampler->recent_head] = token;
+    sampler->recent_head = (sampler->recent_head + 1) % LLM_REP_WINDOW;
+    if (sampler->recent_count < LLM_REP_WINDOW) {
+        sampler->recent_count++;
+    }
+}
+
+static void apply_rep_penalty(const LlmSampler *sampler, float *logits)
+{
+    if (sampler->rep_penalty <= 1.0f || sampler->recent_count <= 0) {
+        return;
+    }
+    float p = sampler->rep_penalty;
+    float inv_p = 1.0f / p;
+
+    for (int i = 0; i < sampler->recent_count; i++) {
+        int tok = sampler->recent_tokens[i];
+        /* Ignore tokens spéciaux (<unk>, BOS, EOS) */
+        if (tok <= 2 || tok >= sampler->vocab_size) {
+            continue;
+        }
+        /* Ne pénalise chaque token unique qu'une seule fois dans la fenêtre */
+        bool already_seen = false;
+        for (int j = 0; j < i; j++) {
+            if (sampler->recent_tokens[j] == tok) {
+                already_seen = true;
+                break;
+            }
+        }
+        if (already_seen) {
+            continue;
+        }
+        if (logits[tok] > 0.0f) {
+            logits[tok] *= inv_p;
+        } else {
+            logits[tok] *= p;
+        }
+    }
 }
 
 void llm_sampler_free(LlmSampler *sampler)
@@ -1183,6 +1237,8 @@ void llm_sampler_free(LlmSampler *sampler)
 
 int llm_sample(LlmSampler *sampler, float *logits)
 {
+    apply_rep_penalty(sampler, logits);
+
     if (sampler->temperature <= 0.0f) {
         return sample_argmax(logits, sampler->vocab_size);
     }

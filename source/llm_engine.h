@@ -5,7 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define LLM_Q8_MAGIC 0x616B3432u /* "ak42" (format llama2.c version 2) */
+#define LLM_Q8_MAGIC    0x616B3432u /* "ak42" (format llama2.c version 2) */
+#define LLM_REP_WINDOW  64          /* Fenêtre de pénalité de répétition (en tokens) */
 
 /**
  * En-tête binaire commun (7 x int32 = 28 octets).
@@ -115,6 +116,10 @@ typedef struct {
     LlmProbIndex *probindex;
     float         temperature;
     float         topp;
+    float         rep_penalty;
+    int           recent_tokens[LLM_REP_WINDOW];
+    int           recent_count;
+    int           recent_head;
     uint64_t      rng_state;
 } LlmSampler;
 
@@ -184,7 +189,17 @@ int llm_sampler_init(
 void llm_sampler_free(LlmSampler *sampler);
 
 /**
- * Tire le prochain token à partir des logits (modifie logits en place si temp > 0).
+ * Configure la pénalité de répétition (1.0 = désactivée, recommandé : 1.1 à 1.2).
+ */
+void llm_sampler_set_rep_penalty(LlmSampler *sampler, float penalty);
+
+/**
+ * Enregistre un token récent dans la fenêtre de pénalité de répétition.
+ */
+void llm_sampler_record_token(LlmSampler *sampler, int token);
+
+/**
+ * Tire le prochain token à partir des logits (modifie logits en place).
  */
 int llm_sample(LlmSampler *sampler, float *logits);
 

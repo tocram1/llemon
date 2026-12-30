@@ -264,7 +264,7 @@ static void draw_bottom_dashboard(AppState *app)
     if (temp <= 0.0f) {
         console_printf_utf8("Temp   : " CONSOLE_YELLOW "0.0 (Greedy)" CONSOLE_RESET "  [Haut/Bas]\n");
     } else {
-        console_printf_utf8("Temp   : " CONSOLE_YELLOW "%.1f (Top-P .9)" CONSOLE_RESET " [Haut/Bas]\n", temp);
+        console_printf_utf8("Temp   : " CONSOLE_YELLOW "%.1f (P.85 R1.15)" CONSOLE_RESET " [H/B]\n", temp);
     }
     console_printf_utf8("MaxTok : " CONSOLE_YELLOW "%-3d" CONSOLE_RESET "           [L / R]\n", steps);
     console_printf_utf8(
@@ -358,11 +358,12 @@ static void run_generation(AppState *app, const char *prompt)
     uint64_t seed = svcGetSystemTick() ^ (osGetTime() << 16);
 
     LlmSampler sampler;
-    if (llm_sampler_init(&sampler, c->vocab_size, temperature, 0.9f, seed) != 0) {
+    if (llm_sampler_init(&sampler, c->vocab_size, temperature, 0.85f, seed) != 0) {
         consoleSelect(&app->top_console);
         console_printf_utf8(CONSOLE_RED "[Erreur] Mémoire insuffisante (sampler).\n" CONSOLE_RESET);
         return;
     }
+    llm_sampler_set_rep_penalty(&sampler, 1.15f);
 
     bool is_chat_turn = (app->chat_mode && prompt[0] != '\0');
     bool is_followup  = (is_chat_turn && app->ctx_pos > 0);
@@ -398,8 +399,10 @@ static void run_generation(AppState *app, const char *prompt)
         return;
     }
 
-    /* Si le contexte multi-tours est trop plein pour ce tour + une réponse, on repart sur un fil neuf */
-    if (is_followup && (app->ctx_pos + num_prompt_tokens + 8 >= c->seq_len)) {
+    /* Si le contexte multi-tours n'a plus la place pour ce tour + une réponse complète (~48 tok),
+       on repart sur un fil neuf avant de générer pour éviter de couper la phrase en plein milieu */
+    int min_reply_headroom = (max_steps < 48) ? max_steps : 48;
+    if (is_followup && (app->ctx_pos + num_prompt_tokens + min_reply_headroom >= c->seq_len)) {
         reset_conversation(app);
         is_followup = false;
         auto_reset  = true;
@@ -474,6 +477,7 @@ static void run_generation(AppState *app, const char *prompt)
             next = prompt_tokens[prompt_idx + 1];
         } else {
             next = llm_sample(&sampler, logits);
+            llm_sampler_record_token(&sampler, next);
         }
         pos++;
 

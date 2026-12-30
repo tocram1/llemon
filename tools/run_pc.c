@@ -43,8 +43,9 @@ static void print_usage(const char *prog)
         "  -z <path>    Fichier tokenizer binaire (obligatoire)\n"
         "  -i <prompt>  Texte de prompt initial (défaut: vide)\n"
         "  -n <steps>   Nombre max de tokens à générer (défaut: seq_len)\n"
-        "  -t <float>   Température (0.0 = greedy, défaut: 0.8)\n"
-        "  -p <float>   Top-P nucleus sampling (défaut: 0.9)\n"
+        "  -t <float>   Température (0.0 = greedy, défaut: 0.7)\n"
+        "  -p <float>   Top-P nucleus sampling (défaut: 0.85)\n"
+        "  -r <float>   Pénalité de répétition (défaut: 1.15, 1.0 = off)\n"
         "  -s <int>     Graine aléatoire (défaut: horloge)\n"
         "  -c           Mode chat LLeMon (formate 'User: <prompt>\\nLLeMon:' et s'arrête en fin de réplique)\n",
         prog
@@ -62,8 +63,9 @@ int main(int argc, char **argv)
     const char *tokenizer_path  = NULL;
     const char *prompt          = "";
     int         steps           = 0;
-    float       temperature     = 0.8f;
-    float       topp            = 0.9f;
+    float       temperature     = 0.7f;
+    float       topp            = 0.85f;
+    float       rep_penalty     = 1.15f;
     uint64_t    seed            = (uint64_t)time(NULL);
     bool        chat_mode       = false;
 
@@ -87,6 +89,7 @@ int main(int argc, char **argv)
             case 'n': steps          = atoi(argv[i + 1]); break;
             case 't': temperature    = (float)atof(argv[i + 1]); break;
             case 'p': topp           = (float)atof(argv[i + 1]); break;
+            case 'r': rep_penalty    = (float)atof(argv[i + 1]); break;
             case 's': seed           = (uint64_t)strtoull(argv[i + 1], NULL, 10); break;
             default:
                 print_usage(argv[0]);
@@ -131,6 +134,7 @@ int main(int argc, char **argv)
         llm_free(&model);
         return 1;
     }
+    llm_sampler_set_rep_penalty(&sampler, rep_penalty);
 
     if (steps <= 0 || steps > c->seq_len) {
         steps = c->seq_len;
@@ -196,6 +200,7 @@ int main(int argc, char **argv)
             next = prompt_tokens[pos + 1];
         } else {
             next = llm_sample(&sampler, logits);
+            llm_sampler_record_token(&sampler, next);
         }
         pos++;
 
