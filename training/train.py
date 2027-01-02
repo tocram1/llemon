@@ -12,6 +12,7 @@ import os
 import time
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from model import LLeMonTransformer, ModelConfig
 
@@ -25,14 +26,20 @@ def get_batch(data: np.memmap, batch_size: int, seq_len: int, device: str) -> tu
     return x.to(device), y.to(device)
 
 
-def get_masked_batch(
-    data_x: torch.Tensor,
-    data_y: torch.Tensor,
-    batch_size: int,
-    device: str,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    ix = torch.randint(0, data_x.size(0), (batch_size,))
-    return data_x[ix].to(device, non_blocking=True), data_y[ix].to(device, non_blocking=True)
+def get_masked_batch(data, batch_size: int, device: str):
+    dx, dy, dw = data
+    ix = torch.randint(0, dx.size(0), (min(batch_size, dx.size(0)),))
+    return dx[ix].to(device), dy[ix].to(device), dw[ix].to(device)
+
+
+def weighted_loss(model, x, y, w, reply_only: bool = False) -> torch.Tensor:
+    """CE pondérée : 1.0 sur les réponses de LLeMon, user_weight (~0.15) sur la question."""
+    logits, _ = model(x, y)
+    flat = F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1), ignore_index=-1, reduction="none")
+    wf = w.view(-1).float()
+    if reply_only:
+        wf = (wf >= 0.999).float()
+    return (flat * wf).sum() / wf.sum().clamp_min(1e-6)
 
 
 @torch.no_grad()
@@ -51,23 +58,22 @@ def estimate_loss(
     out = {}
     for split, data in (("train", train_data), ("val", val_data)):
         if masked_mode:
-            dx, dy = data
+            dx, dy, dw = data
             n_eval = min(eval_iters, max(1, (dx.size(0) + batch_size - 1) // batch_size))
             losses = []
-            if split == "val" and dx.size(0) <= eval_iters * batch_size:
-                # Évaluation déterministe complète sur tout le jeu de validation
+            # Loss rapportée = réponses de LLeMon uniquement (comparable aux runs précédents)
+            if split == "val":
                 for start in range(0, dx.size(0), batch_size):
-                    bx = dx[start : start + batch_size].to(device)
-                    by = dy[start : start + batch_size].to(device)
+                    sl = slice(start, start + batch_size)
                     with ctx:
-                        _, loss = model(bx, by)
+                        loss = weighted_loss(model, dx[sl].to(device), dy[sl].to(device), dw[sl].to(device), True)
                     if not torch.isnan(loss):
                         losses.append(loss.item())
             else:
                 for _ in range(n_eval):
-                    bx, by = get_masked_batch(dx, dy, min(batch_size, dx.size(0)), device)
+                    bx, by, bw = get_masked_batch(data, batch_size, device)
                     with ctx:
-                        _, loss = model(bx, by)
+                        loss = weighted_loss(model, bx, by, bw, True)
                     if not torch.isnan(loss):
                         losses.append(loss.item())
             out[split] = float(np.mean(losses)) if losses else float("inf")
@@ -135,8 +141,14 @@ def main() -> None:
         train_y = torch.from_numpy(npz["train_y"].astype(np.int64))
         val_x = torch.from_numpy(npz["val_x"].astype(np.int64))
         val_y = torch.from_numpy(npz["val_y"].astype(np.int64))
-        train_data = (train_x, train_y)
-        val_data = (val_x, val_y)
+        if "train_w" in npz:
+            train_w = torch.from_numpy(npz["train_w"].astype(np.float32))
+            val_w = torch.from_numpy(npz["val_w"].astype(np.float32))
+        else:
+            train_w = (train_y != -1).float()
+            val_w = (val_y != -1).float()
+        train_data = (train_x, train_y, train_w)
+        val_data = (val_x, val_y, val_w)
         print(
             f"[Data Masked] train={train_x.size(0):,} dialogues | val={val_x.size(0):,} dialogues "
             f"(seq_len={train_x.size(1)})"
@@ -226,13 +238,15 @@ def main() -> None:
         if step == args.max_iters:
             break
 
+        optimizer.zero_grad(set_to_none=True)
         if masked_mode:
-            x, y = get_masked_batch(train_data[0], train_data[1], min(args.batch_size, train_data[0].size(0)), args.device)
+            x, y, w = get_masked_batch(train_data, args.batch_size, args.device)
+            with ctx:
+                loss = weighted_loss(model, x, y, w)
         else:
             x, y = get_batch(train_data, args.batch_size, cfg.seq_len, args.device)
-        optimizer.zero_grad(set_to_none=True)
-        with ctx:
-            _, loss = model(x, y)
+            with ctx:
+                _, loss = model(x, y)
 
         if scaler is not None and scaler.is_enabled():
             scaler.scale(loss).backward()

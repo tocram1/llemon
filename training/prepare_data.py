@@ -177,6 +177,8 @@ def encode_stories_to_bin(
     val_bin_path: str,
     val_ratio: float = 0.02,
     seed: int = 42,
+    chat_pairs: list[tuple[str, str]] | None = None,
+    chat_repeat: int = 1,
 ) -> None:
     import numpy as np
     import sentencepiece as spm
@@ -199,6 +201,28 @@ def encode_stories_to_bin(
             val_tokens.extend(ids)
         else:
             train_tokens.extend(ids)
+
+    # Dialogues formatés <|user|>q<|end|><|assistant|>a<|end|> mélangés au pré-entraînement :
+    # chaque segment est encodé séparément (même préfixe d'espace que tokenizer.c et le fine-tuning)
+    n_chat_tok = 0
+    if chat_pairs:
+        uid, aid, eid = sp.piece_to_id("<|user|>"), sp.piece_to_id("<|assistant|>"), sp.piece_to_id("<|end|>")
+        for rep in range(max(1, chat_repeat)):
+            for k, (q, a) in enumerate(chat_pairs):
+                ids = (
+                    [sp.bos_id(), uid] + sp.encode(q, out_type=int) + [eid, aid]
+                    + sp.encode(a, out_type=int) + [eid, sp.eos_id()]
+                )
+                if k % 50 == 0:
+                    if rep == 0:
+                        val_tokens.extend(ids)
+                    continue
+                train_tokens.extend(ids)
+                n_chat_tok += len(ids)
+        print(
+            f"[Dataset] +{len(chat_pairs)} dialogues x{chat_repeat} = {n_chat_tok:,} tokens chat "
+            f"({100.0 * n_chat_tok / max(1, len(train_tokens)):.1f}% du train)"
+        )
 
     train_arr = np.asarray(train_tokens, dtype=np.uint16)
     val_arr = np.asarray(val_tokens, dtype=np.uint16)
@@ -278,6 +302,12 @@ def run_pretrain_prep(args: argparse.Namespace) -> None:
     tok_bin_path = sp_prefix + ".bin"
     export_sp_to_llama2c_bin(sp_model_path, tok_bin_path)
 
+    chat_pairs: list[tuple[str, str]] = []
+    if args.chat_v2 and args.lang == "fr" and args.chat_dataset:
+        chat_pairs = load_oasst_fr_pairs(args.chat_dataset)
+        if len(chat_pairs) < 200:
+            raise RuntimeError(f"Trop peu de dialogues FR pour activer <|user|>/<|assistant|> ({len(chat_pairs)})")
+
     pretrain_prefix = f"pretrain{args.tok_suffix}"
     encode_stories_to_bin(
         all_stories,
@@ -285,7 +315,55 @@ def run_pretrain_prep(args: argparse.Namespace) -> None:
         os.path.join(args.out_dir, f"{pretrain_prefix}_train.bin"),
         os.path.join(args.out_dir, f"{pretrain_prefix}_val.bin"),
         val_ratio=args.val_ratio,
+        chat_pairs=chat_pairs,
+        chat_repeat=args.chat_repeat,
     )
+
+
+def _trim_sentences(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    out = ""
+    for p in parts:
+        if len(out) + len(p) + 1 > max_chars:
+            break
+        out = f"{out} {p}".strip()
+    return out
+
+
+def load_oasst_fr_pairs(dataset_name: str) -> list[tuple[str, str]]:
+    """Paires (question humaine -> réponse) en français depuis OpenAssistant (oasst1/oasst2)."""
+    from datasets import load_dataset
+
+    msgs: dict[str, dict] = {}
+    for split in ("train", "validation"):
+        try:
+            ds = load_dataset(dataset_name, split=split, streaming=True)
+        except Exception as exc:
+            print(f"[Chat] split {split} indisponible ({exc})")
+            continue
+        for row in ds:
+            if row.get("lang") != "fr":
+                continue
+            msgs[row["message_id"]] = {"role": row["role"], "text": row["text"], "parent": row.get("parent_id")}
+
+    pairs: list[tuple[str, str]] = []
+    for m in msgs.values():
+        if m["role"] != "assistant" or m["parent"] not in msgs:
+            continue
+        parent = msgs[m["parent"]]
+        if parent["role"] != "prompter":
+            continue
+        q = normalize_for_3ds(parent["text"]).replace("\n", " ")
+        a = _trim_sentences(normalize_for_3ds(m["text"]).replace("\n", " "), 380)
+        if not (3 <= len(q) <= 260) or len(a) < 8:
+            continue
+        if not is_clean_text(q, min_len=3) or not is_clean_text(a, min_len=8):
+            continue
+        pairs.append((q, a))
+    print(f"[Chat] {dataset_name} : {len(msgs)} messages FR -> {len(pairs)} paires question/réponse")
+    return pairs
 
 
 def _parse_chat_turns(block: str) -> list[tuple[str, str]]:
@@ -310,6 +388,7 @@ def encode_masked_dialogues_to_npz(
     seq_len: int = 256,
     val_ratio: float = 0.05,
     seed: int = 42,
+    user_weight: float = 0.0,
 ) -> None:
     """
     Encode chaque dialogue en séquence isolée paddée à `seq_len` (zéro cross-talk entre dialogues !)
@@ -333,6 +412,7 @@ def encode_masked_dialogues_to_npz(
 
     xs: list[np.ndarray] = []
     ys: list[np.ndarray] = []
+    ws: list[np.ndarray] = []
     skipped_long = 0
     skipped_parse = 0
 
@@ -343,7 +423,7 @@ def encode_masked_dialogues_to_npz(
             continue
 
         full_ids: list[int] = [sp.bos_id()]
-        pred_mask: list[int] = [0]
+        pred_mask: list[float] = [0.0]
 
         for role, msg in turns:
             msg_ids = sp.encode(msg, out_type=int)
@@ -352,12 +432,12 @@ def encode_masked_dialogues_to_npz(
                 break
             if role == "User":
                 full_ids.extend([user_id] + msg_ids + [end_id])
-                pred_mask.extend([0] * (len(msg_ids) + 2))
+                pred_mask.extend([user_weight] * (len(msg_ids) + 2))
             else:
                 full_ids.append(asst_id)
-                pred_mask.append(0)
+                pred_mask.append(user_weight)
                 full_ids.extend(msg_ids + [end_id])
-                pred_mask.extend([1] * (len(msg_ids) + 1))
+                pred_mask.extend([1.0] * (len(msg_ids) + 1))
 
         if len(full_ids) < 4:
             skipped_parse += 1
@@ -368,16 +448,19 @@ def encode_masked_dialogues_to_npz(
 
         x_arr = np.zeros(seq_len, dtype=np.uint16)
         y_arr = np.full(seq_len, -1, dtype=np.int16)
+        w_arr = np.zeros(seq_len, dtype=np.float16)
 
         n_x = min(seq_len, len(full_ids) - 1)
         x_arr[:n_x] = np.asarray(full_ids[:n_x], dtype=np.uint16)
         for j in range(n_x):
-            if pred_mask[j + 1] == 1:
+            if pred_mask[j + 1] > 0.0:
                 y_arr[j] = full_ids[j + 1]
+                w_arr[j] = pred_mask[j + 1]
 
-        if np.any(y_arr != -1):
+        if np.any(w_arr >= 0.999):
             xs.append(x_arr)
             ys.append(y_arr)
+            ws.append(w_arr)
 
     if not xs:
         raise RuntimeError("Aucun dialogue valide encodé pour le fine-tuning masqué !")
@@ -392,17 +475,20 @@ def encode_masked_dialogues_to_npz(
 
     all_x = np.stack(xs, axis=0)
     all_y = np.stack(ys, axis=0)
+    all_w = np.stack(ws, axis=0)
 
-    train_x, train_y = all_x[train_idx], all_y[train_idx]
-    val_x, val_y = all_x[val_idx], all_y[val_idx]
-    active_toks = int(np.sum(train_y != -1))
+    train_x, train_y, train_w = all_x[train_idx], all_y[train_idx], all_w[train_idx]
+    val_x, val_y, val_w = all_x[val_idx], all_y[val_idx], all_w[val_idx]
+    active_toks = int(np.sum(train_w >= 0.999))
 
     np.savez_compressed(
         npz_out_path,
         train_x=train_x,
         train_y=train_y,
+        train_w=train_w,
         val_x=val_x,
         val_y=val_y,
+        val_w=val_w,
     )
     print(
         f"[Masked FT] train={len(train_x)} dialogues ({active_toks:,} tokens réponse supervisés) | "
@@ -439,6 +525,7 @@ def run_finetune_prep(args: argparse.Namespace) -> None:
             os.path.join(args.out_dir, f"{ft_prefix}_masked.npz"),
             seq_len=args.seq_len,
             val_ratio=max(0.05, args.val_ratio),
+            user_weight=args.user_loss_weight,
         )
     else:
         encode_stories_to_bin(
@@ -457,6 +544,9 @@ def main() -> None:
     parser.add_argument("--tok-suffix", default=None, help="Suffixe de fichiers (ex: _fr, _en). Auto selon --lang.")
     parser.add_argument("--chat-v2", action="store_true", help="Ajoute <|user|>, <|assistant|>, <|end|> et prépare le FT masqué")
     parser.add_argument("--seq-len", type=int, default=256)
+    parser.add_argument("--chat-dataset", default="OpenAssistant/oasst2", help="Dialogues FR mélangés au pré-entraînement ('' = off)")
+    parser.add_argument("--chat-repeat", type=int, default=5)
+    parser.add_argument("--user-loss-weight", type=float, default=0.15, help="Poids de loss sur la question en fine-tuning")
     parser.add_argument("--out-dir", default="data_prepared")
     parser.add_argument("--vocab-size", type=int, default=2048)
     parser.add_argument("--target-mb", type=int, default=60, help="Taille cible totale du corpus en Mo (pretrain)")
