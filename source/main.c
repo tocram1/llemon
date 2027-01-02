@@ -1,11 +1,13 @@
 #include <3ds.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "console_utf8.h"
 #include "llm_engine.h"
@@ -15,17 +17,12 @@
 #define PROMPT_MAX_CHARS 256
 #define PROMPT_BUF_SIZE  768
 #define PATH_BUF_SIZE    256
+#define MAX_SD_MODELS    16
 
-/* Emplacements de modèles testés par ordre de priorité sur la carte SD */
-static const char *const kModelCandidates[] = {
-    "sdmc:/3ds/llemon/model_q8.bin",
-    "sdmc:/3ds/llemon/model_fp32.bin",
-    "sdmc:/3ds/llemon/model.bin",
-    "sdmc:/3ds/mini_llm/model_q8.bin",
-    "sdmc:/3ds/mini_llm/model.bin",
-    "sdmc:/3ds/llemon/stories260K_q8.bin",
-    "sdmc:/3ds/llemon/stories260K.bin",
-    "sdmc:/3ds/mini_llm/stories260K.bin",
+/* Dossiers scannés sur la carte SD pour trouver tous les modèles disponibles */
+static const char *const kModelDirs[] = {
+    "sdmc:/3ds/llemon",
+    "sdmc:/3ds/mini_llm",
 };
 
 static const float kTempPresets[] = { 0.0f, 0.5f, 0.8f, 1.0f };
@@ -49,11 +46,17 @@ typedef struct {
     bool         model_loaded;
     char         model_name[64];
     char         model_dir[PATH_BUF_SIZE];
+    char         sd_models[MAX_SD_MODELS][PATH_BUF_SIZE];
+    int          sd_model_count;
+    int          sd_model_idx;
     int          temp_idx;
     int          steps_idx;
     bool         mt_enabled;
     bool         chat_mode;
     int          ctx_pos;
+    int          rep_tokens[LLM_REP_WINDOW];
+    int          rep_count;
+    int          rep_head;
     double       last_tok_s;
     int          last_gen_tokens;
 } AppState;
@@ -114,7 +117,9 @@ static void extract_dir_and_name(const char *full_path, char *dir_out, size_t di
 
 static void reset_conversation(AppState *app)
 {
-    app->ctx_pos = 0;
+    app->ctx_pos   = 0;
+    app->rep_count = 0;
+    app->rep_head  = 0;
     if (app->model_loaded) {
         llm_reset_cache(&app->model);
     }
@@ -122,7 +127,9 @@ static void reset_conversation(AppState *app)
 
 static void unload_model(AppState *app)
 {
-    app->ctx_pos = 0;
+    app->ctx_pos   = 0;
+    app->rep_count = 0;
+    app->rep_head  = 0;
     if (app->model_loaded) {
         tokenizer_free(&app->tokenizer);
         llm_free(&app->model);
@@ -131,38 +138,157 @@ static void unload_model(AppState *app)
     }
 }
 
-static bool load_model_from_sd(AppState *app)
+static bool is_model_bin_filename(const char *name)
 {
-    unload_model(app);
+    if (!name || name[0] == '.') {
+        return false;
+    }
+    size_t len = strlen(name);
+    if (len <= 4 || strcasecmp(name + len - 4, ".bin") != 0) {
+        return false;
+    }
+    /* Ignore les fichiers de tokenizer (tok2048.bin, tok2048_fr.bin, tokenizer.bin...) */
+    if (strncasecmp(name, "tok", 3) == 0) {
+        return false;
+    }
+    return true;
+}
 
-    consoleSelect(&app->top_console);
-    console_printf_utf8(CONSOLE_CYAN "[SD] Recherche d'un modèle...\n" CONSOLE_RESET);
-    gfxFlushBuffers();
-    gfxSwapBuffers();
+static int model_sort_rank(const char *full_path)
+{
+    const char *base = strrchr(full_path, '/');
+    base = base ? (base + 1) : full_path;
 
-    const char *found_model = NULL;
-    size_t n_candidates = sizeof(kModelCandidates) / sizeof(kModelCandidates[0]);
-    for (size_t i = 0; i < n_candidates; i++) {
-        if (file_exists(kModelCandidates[i])) {
-            found_model = kModelCandidates[i];
-            break;
+    if (strcasecmp(base, "model_fr_q8.bin") == 0 || strcasecmp(base, "model_v2_fr_q8.bin") == 0) return 0;
+    if (strcasecmp(base, "model_en_q8.bin") == 0 || strcasecmp(base, "model_v2_en_q8.bin") == 0) return 1;
+    if (strcasecmp(base, "model_q8.bin") == 0) return 2;
+    if (strcasecmp(base, "model_v1_q8.bin") == 0) return 3;
+    if (strstr(base, "_q8.bin") != NULL) return 4;
+    if (strncasecmp(base, "model", 5) == 0) return 5;
+    return 6;
+}
+
+static int compare_model_paths(const void *a, const void *b)
+{
+    const char *pa = (const char *)a;
+    const char *pb = (const char *)b;
+    int ra = model_sort_rank(pa);
+    int rb = model_sort_rank(pb);
+    if (ra != rb) {
+        return ra - rb;
+    }
+    return strcasecmp(pa, pb);
+}
+
+static int scan_sd_models(AppState *app)
+{
+    app->sd_model_count = 0;
+    size_t n_dirs = sizeof(kModelDirs) / sizeof(kModelDirs[0]);
+
+    for (size_t d = 0; d < n_dirs && app->sd_model_count < MAX_SD_MODELS; d++) {
+        DIR *dir = opendir(kModelDirs[d]);
+        if (!dir) {
+            continue;
+        }
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL && app->sd_model_count < MAX_SD_MODELS) {
+            if (!is_model_bin_filename(ent->d_name)) {
+                continue;
+            }
+            snprintf(
+                app->sd_models[app->sd_model_count],
+                PATH_BUF_SIZE,
+                "%s/%s",
+                kModelDirs[d],
+                ent->d_name
+            );
+            app->sd_model_count++;
+        }
+        closedir(dir);
+    }
+
+    if (app->sd_model_count > 1) {
+        qsort(app->sd_models, (size_t)app->sd_model_count, PATH_BUF_SIZE, compare_model_paths);
+    }
+    return app->sd_model_count;
+}
+
+static void resolve_tokenizer_path(
+    const char *model_dir,
+    const char *model_name,
+    int32_t vocab_size,
+    char *out_path,
+    size_t out_sz
+)
+{
+    /* Associe automatiquement tok<V>_fr.bin / tok<V>_en.bin / tok<V>_v1.bin au modèle correspondant */
+    const char *variant_suffix = NULL;
+    if (strstr(model_name, "_fr") != NULL || strstr(model_name, "_FR") != NULL) {
+        variant_suffix = "_fr";
+    } else if (strstr(model_name, "_en") != NULL || strstr(model_name, "_EN") != NULL) {
+        variant_suffix = "_en";
+    } else if (strstr(model_name, "_v1") != NULL || strstr(model_name, "_V1") != NULL) {
+        variant_suffix = "_v1";
+    }
+
+    if (variant_suffix) {
+        snprintf(out_path, out_sz, "%s/tok%" PRId32 "%s.bin", model_dir, vocab_size, variant_suffix);
+        if (file_exists(out_path)) {
+            return;
         }
     }
 
-    if (!found_model) {
+    snprintf(out_path, out_sz, "%s/tok%" PRId32 ".bin", model_dir, vocab_size);
+    if (file_exists(out_path)) {
+        return;
+    }
+
+    snprintf(out_path, out_sz, "%s/tokenizer.bin", model_dir);
+}
+
+static bool load_model_from_sd(AppState *app, bool cycle_next)
+{
+    char prev_path[PATH_BUF_SIZE + 68];
+    prev_path[0] = '\0';
+    if (app->model_loaded && app->model_name[0] != '\0') {
+        snprintf(prev_path, sizeof(prev_path), "%s/%s", app->model_dir, app->model_name);
+    }
+
+    unload_model(app);
+    scan_sd_models(app);
+
+    consoleSelect(&app->top_console);
+
+    if (app->sd_model_count <= 0) {
         console_printf_utf8(
             CONSOLE_RED "[SD] Aucun modèle trouvé.\n" CONSOLE_RESET
-            "Placez sur votre carte SD dans :\n"
-            "  /3ds/llemon/model_q8.bin (ou model_fp32.bin)\n"
-            "  /3ds/llemon/tok2048.bin\n"
-            "(ou stories260K.bin + tok512.bin)\n"
-            "Puis appuyez sur [SELECT] pour recharger.\n\n"
+            "Placez sur votre carte SD dans /3ds/llemon/ :\n"
+            "  model_fr_q8.bin + tok2048_fr.bin (V2 FR)\n"
+            "  ou model_v1_q8.bin + tok2048.bin (V1)\n"
+            "Puis appuyez sur [SELECT] pour charger.\n\n"
         );
         return false;
     }
 
+    int target_idx = 0;
+    if (prev_path[0] != '\0') {
+        for (int i = 0; i < app->sd_model_count; i++) {
+            if (strcmp(app->sd_models[i], prev_path) == 0) {
+                target_idx = cycle_next ? ((i + 1) % app->sd_model_count) : i;
+                break;
+            }
+        }
+    } else if (cycle_next) {
+        target_idx = (app->sd_model_idx + 1) % app->sd_model_count;
+    }
+    app->sd_model_idx = target_idx;
+
+    const char *found_model = app->sd_models[target_idx];
     extract_dir_and_name(found_model, app->model_dir, sizeof(app->model_dir), app->model_name, sizeof(app->model_name));
-    console_printf_utf8("[SD] Chargement de %s...\n", app->model_name);
+    console_printf_utf8(
+        CONSOLE_CYAN "[SD] Chargement (%d/%d) : %s...\n" CONSOLE_RESET,
+        target_idx + 1, app->sd_model_count, app->model_name
+    );
     gfxFlushBuffers();
     gfxSwapBuffers();
 
@@ -174,12 +300,8 @@ static bool load_model_from_sd(AppState *app)
         return false;
     }
 
-    /* Recherche automatique du tokenizer correspondant au vocab_size du modèle */
     char tok_path[PATH_BUF_SIZE + 32];
-    snprintf(tok_path, sizeof(tok_path), "%s/tok%" PRId32 ".bin", app->model_dir, app->model.config.vocab_size);
-    if (!file_exists(tok_path)) {
-        snprintf(tok_path, sizeof(tok_path), "%s/tokenizer.bin", app->model_dir);
-    }
+    resolve_tokenizer_path(app->model_dir, app->model_name, app->model.config.vocab_size, tok_path, sizeof(tok_path));
 
     if (tokenizer_load(&app->tokenizer, tok_path, app->model.config.vocab_size) != 0) {
         console_printf_utf8(
@@ -193,12 +315,14 @@ static bool load_model_from_sd(AppState *app)
     osTickCounterUpdate(&load_tc);
     double load_s = osTickCounterRead(&load_tc) / 1000.0;
 
+    const char *tok_base = strrchr(tok_path, '/');
+    tok_base = tok_base ? (tok_base + 1) : tok_path;
+    bool is_v2_chat = tokenizer_has_chat_tokens(&app->tokenizer);
+
     app->model_loaded = true;
     console_printf_utf8(
-        CONSOLE_GREEN "[OK] Modèle prêt en %.2f s !" CONSOLE_RESET " (vocab=%" PRId32 ", seq=%" PRId32 ")\n\n",
-        load_s,
-        app->model.config.vocab_size,
-        app->model.config.seq_len
+        CONSOLE_GREEN "[OK] Prêt en %.2f s !" CONSOLE_RESET " (%s, chat %s)\n\n",
+        load_s, tok_base, is_v2_chat ? "V2 <|tags|>" : "V1 texte"
     );
     return true;
 }
@@ -209,7 +333,7 @@ static void draw_bottom_dashboard(AppState *app)
     consoleClear();
     console_utf8_reset();
 
-    console_printf_utf8(CONSOLE_CYAN "=== LLeMon v0.5 (Q8_0 + MT) ===========" CONSOLE_RESET "\n");
+    console_printf_utf8(CONSOLE_CYAN "=== LLeMon v0.6 (Q8_0 + MT) ===========" CONSOLE_RESET "\n");
     if (app->hw.is_new3ds) {
         console_printf_utf8(CONSOLE_GREEN "New 3DS (804 MHz + 2 Mo L2)" CONSOLE_RESET "\n");
     } else {
@@ -226,14 +350,23 @@ static void draw_bottom_dashboard(AppState *app)
 
     if (app->model_loaded) {
         const LlmConfig *c = &app->model.config;
-        console_printf_utf8("Modèle : " CONSOLE_GREEN "%s" CONSOLE_RESET "\n", app->model_name);
-        if (app->model.is_quantized) {
+        bool is_v2 = tokenizer_has_chat_tokens(&app->tokenizer);
+        if (app->sd_model_count > 1) {
             console_printf_utf8(
-                "Format : " CONSOLE_GREEN "INT8 Q8_0 (GS=%" PRId32 ")" CONSOLE_RESET " [ARMv6]\n",
-                app->model.group_size
+                "Modèle : " CONSOLE_GREEN "%-20.20s" CONSOLE_RESET " (%d/%d)\n",
+                app->model_name, app->sd_model_idx + 1, app->sd_model_count
             );
         } else {
-            console_printf_utf8("Format : " CONSOLE_YELLOW "FP32" CONSOLE_RESET "\n");
+            console_printf_utf8("Modèle : " CONSOLE_GREEN "%s" CONSOLE_RESET "\n", app->model_name);
+        }
+        if (app->model.is_quantized) {
+            console_printf_utf8(
+                "Format : " CONSOLE_GREEN "Q8_0 (GS=%" PRId32 ")" CONSOLE_RESET " [ARMv6|%s]\n",
+                app->model.group_size,
+                is_v2 ? "ChatV2" : "ChatV1"
+            );
+        } else {
+            console_printf_utf8("Format : " CONSOLE_YELLOW "FP32" CONSOLE_RESET " [%s]\n", is_v2 ? "ChatV2" : "ChatV1");
         }
         console_printf_utf8(
             "Arch   : d%" PRId32 " L%" PRId32 " H%" PRId32 "/%" PRId32 " V%" PRId32 " S%" PRId32 "\n",
@@ -284,7 +417,11 @@ static void draw_bottom_dashboard(AppState *app)
     console_printf_utf8("---------------------------------------\n");
     console_printf_utf8("[A] Parler à LLeMon / Prompt\n");
     console_printf_utf8("[Y] Générer libre  [B] Mode/Stop\n");
-    console_printf_utf8("[X] Nouv. fil/Eff. [SEL] Recharger SD\n");
+    if (app->sd_model_count > 1) {
+        console_printf_utf8("[X] Nouv. fil/Eff. [SEL] Modèle suiv.\n");
+    } else {
+        console_printf_utf8("[X] Nouv. fil/Eff. [SEL] Recharger SD\n");
+    }
     console_printf_utf8("[START] Quitter\n");
 
     consoleSelect(&app->top_console);
@@ -365,22 +502,31 @@ static void run_generation(AppState *app, const char *prompt)
     }
     llm_sampler_set_rep_penalty(&sampler, 1.15f);
 
-    bool is_chat_turn = (app->chat_mode && prompt[0] != '\0');
-    bool is_followup  = (is_chat_turn && app->ctx_pos > 0);
-    bool auto_reset   = false;
-    char formatted_prompt[PROMPT_BUF_SIZE + 32];
+    bool is_chat_turn  = (app->chat_mode && prompt[0] != '\0');
+    bool use_v2_tokens = tokenizer_has_chat_tokens(&app->tokenizer);
+    bool is_followup   = (is_chat_turn && app->ctx_pos > 0);
+    bool auto_reset    = false;
+    char formatted_prompt[PROMPT_BUF_SIZE + 64];
     const char *effective_prompt = prompt;
 
     if (is_chat_turn) {
-        snprintf(
-            formatted_prompt, sizeof(formatted_prompt),
-            is_followup ? "\nUser: %s\nLLeMon:" : "User: %s\nLLeMon:",
-            prompt
-        );
+        if (use_v2_tokens) {
+            snprintf(
+                formatted_prompt, sizeof(formatted_prompt),
+                is_followup ? "<|end|><|user|>%s<|end|><|assistant|>" : "<|user|>%s<|end|><|assistant|>",
+                prompt
+            );
+        } else {
+            snprintf(
+                formatted_prompt, sizeof(formatted_prompt),
+                is_followup ? "\nUser: %s\nLLeMon:" : "User: %s\nLLeMon:",
+                prompt
+            );
+        }
         effective_prompt = formatted_prompt;
     }
 
-    int max_prompt_tokens = (int)strlen(effective_prompt) + 4;
+    int max_prompt_tokens = (int)strlen(effective_prompt) + 8;
     int *prompt_tokens = (int *)malloc((size_t)max_prompt_tokens * sizeof(int));
     if (!prompt_tokens) {
         llm_sampler_free(&sampler);
@@ -406,7 +552,11 @@ static void run_generation(AppState *app, const char *prompt)
         reset_conversation(app);
         is_followup = false;
         auto_reset  = true;
-        snprintf(formatted_prompt, sizeof(formatted_prompt), "User: %s\nLLeMon:", prompt);
+        snprintf(
+            formatted_prompt, sizeof(formatted_prompt),
+            use_v2_tokens ? "<|user|>%s<|end|><|assistant|>" : "User: %s\nLLeMon:",
+            prompt
+        );
         if (tokenizer_encode(&app->tokenizer, formatted_prompt, true, false, prompt_tokens, max_prompt_tokens, &num_prompt_tokens) != 0 ||
             num_prompt_tokens < 1) {
             free(prompt_tokens);
@@ -419,6 +569,11 @@ static void run_generation(AppState *app, const char *prompt)
 
     if (!is_followup) {
         reset_conversation(app);
+    } else if (app->rep_count > 0) {
+        /* Conserve la fenêtre de pénalité de répétition d'un tour à l'autre dans le même fil */
+        memcpy(sampler.recent_tokens, app->rep_tokens, sizeof(app->rep_tokens));
+        sampler.recent_count = app->rep_count;
+        sampler.recent_head  = app->rep_head;
     }
 
     int start_pos   = app->ctx_pos;
@@ -484,6 +639,9 @@ static void run_generation(AppState *app, const char *prompt)
         if (pos >= prompt_end && (next == 1 || next == 2)) {
             break;
         }
+        if (is_chat_turn && pos >= prompt_end && tokenizer_is_special_chat_token(&app->tokenizer, next)) {
+            break;
+        }
 
         const char *piece = tokenizer_decode(&app->tokenizer, token, next);
         if (is_chat_turn) {
@@ -523,9 +681,14 @@ static void run_generation(AppState *app, const char *prompt)
 
     int gen_tokens = pos - start_pos;
     if (is_chat_turn && !stopped_by_user && filled_pos < c->seq_len) {
-        app->ctx_pos = filled_pos;
+        app->ctx_pos   = filled_pos;
+        memcpy(app->rep_tokens, sampler.recent_tokens, sizeof(app->rep_tokens));
+        app->rep_count = sampler.recent_count;
+        app->rep_head  = sampler.recent_head;
     } else {
-        app->ctx_pos = 0;
+        app->ctx_pos   = 0;
+        app->rep_count = 0;
+        app->rep_head  = 0;
     }
 
     osTickCounterUpdate(&total_tc);
@@ -567,7 +730,7 @@ int main(void)
     draw_top_banner(&app);
     draw_bottom_dashboard(&app);
 
-    load_model_from_sd(&app);
+    load_model_from_sd(&app, false);
     draw_bottom_dashboard(&app);
 
     char prompt_buf[PROMPT_BUF_SIZE];
@@ -619,7 +782,7 @@ int main(void)
         }
 
         if (kDown & KEY_SELECT) {
-            load_model_from_sd(&app);
+            load_model_from_sd(&app, true);
             draw_bottom_dashboard(&app);
         }
 

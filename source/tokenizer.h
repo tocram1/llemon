@@ -15,6 +15,9 @@ typedef struct {
     TokenIndex *sorted_vocab;
     int         vocab_size;
     unsigned int max_token_length;
+    int         user_id;      /* ID de "<|user|>" (>= 0 si présent, -1 sur modèle V1) */
+    int         assistant_id; /* ID de "<|assistant|>" (>= 0 si présent, -1 sur modèle V1) */
+    int         end_id;       /* ID de "<|end|>" (>= 0 si présent, -1 sur modèle V1) */
     unsigned char byte_pieces[512]; /* 256 octets stockés sous forme de chaînes de 1 octet + '\0' */
 } Tokenizer;
 
@@ -30,8 +33,19 @@ int tokenizer_load(Tokenizer *t, const char *path, int vocab_size);
 void tokenizer_free(Tokenizer *t);
 
 /**
+ * Indique si le tokenizer possède les tokens spéciaux de chat V2
+ * (<|user|>, <|assistant|>, <|end|>).
+ */
+bool tokenizer_has_chat_tokens(const Tokenizer *t);
+
+/**
+ * Indique si token est un token spécial de contrôle de chat V2.
+ */
+bool tokenizer_is_special_chat_token(const Tokenizer *t, int token);
+
+/**
  * Décode un token ID en chaîne UTF-8 (pointeur interne au tokenizer, ne pas libérer).
- * prev_token permet de gérer la suppression de l'espace initial après BOS (token 1).
+ * prev_token permet de gérer la suppression de l'espace initial après BOS ou un tag de rôle.
  */
 const char *tokenizer_decode(const Tokenizer *t, int prev_token, int token);
 

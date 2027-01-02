@@ -21,6 +21,7 @@ import unicodedata
 
 # Caractères autorisés après normalisation (ASCII imprimable + accents français)
 ALLOWED_FR_CHARS = set("àâäæçéèêëîïôöùûüÿÀÂÄÆÇÉÈÊËÎÏÔÖÙÛÜŸ")
+CHAT_V2_SPECIAL_TOKENS = ["<|user|>", "<|assistant|>", "<|end|>"]
 
 TYPO_REPLACEMENTS = str.maketrans({
     "’": "'",
@@ -130,7 +131,7 @@ def export_sp_to_llama2c_bin(sp_model_path: str, bin_out_path: str) -> None:
 
 
 def extract_text_field(row: dict) -> str:
-    for key in ("text", "story", "content", "french", "fr", "en"):
+    for key in ("text", "story", "content", "output", "french", "fr", "en"):
         val = row.get(key)
         if isinstance(val, str) and val.strip():
             return val
@@ -214,19 +215,37 @@ def run_pretrain_prep(args: argparse.Namespace) -> None:
     import sentencepiece as spm
 
     os.makedirs(args.out_dir, exist_ok=True)
-    half_bytes = (args.target_mb * 1024 * 1024) // 2
+    target_bytes = args.target_mb * 1024 * 1024
 
-    en_stories = load_hf_stories(args.en_dataset, "train", half_bytes)
-    fr_stories = load_hf_stories(args.fr_dataset, "train", half_bytes, filter_lang=args.fr_lang_col)
+    all_stories: list[str] = []
+    if args.lang == "fr":
+        fr_stories = load_hf_stories(args.fr_dataset, "train", target_bytes, filter_lang=args.fr_lang_col)
+        all_stories.extend(fr_stories)
+        got_bytes = sum(len(s.encode("utf-8")) for s in all_stories)
+        if got_bytes < int(target_bytes * 0.85) and args.fr_dataset_extra:
+            rem_bytes = target_bytes - got_bytes
+            print(f"[HF] Complément FR depuis {args.fr_dataset_extra} (~{rem_bytes / (1024*1024):.1f} Mo)...")
+            try:
+                extra_fr = load_hf_stories(args.fr_dataset_extra, "train", rem_bytes)
+                all_stories.extend(extra_fr)
+            except Exception as exc:
+                print(f"[HF] Avertissement complément FR ignoré ({exc})")
+    elif args.lang == "en":
+        all_stories = load_hf_stories(args.en_dataset, "train", target_bytes)
+    else:
+        half_bytes = target_bytes // 2
+        en_stories = load_hf_stories(args.en_dataset, "train", half_bytes)
+        fr_stories = load_hf_stories(args.fr_dataset, "train", half_bytes, filter_lang=args.fr_lang_col)
+        all_stories = en_stories + fr_stories
 
-    all_stories = en_stories + fr_stories
     if not all_stories:
         raise RuntimeError("Aucune histoire valide récupérée !")
 
     # Optionnel : inclure un échantillon du corpus perso uniquement pour le calcul du vocabulaire BPE
-    spm_corpus_path = os.path.join(args.out_dir, "spm_corpus.txt")
+    spm_corpus_path = os.path.join(args.out_dir, f"spm_corpus{args.tok_suffix}.txt")
     with open(spm_corpus_path, "w", encoding="utf-8") as f:
-        for s in all_stories[:40000]:
+        step = max(1, len(all_stories) // 50000)
+        for s in all_stories[::step][:50000]:
             f.write(s + "\n")
         if args.extra_vocab_text and os.path.exists(args.extra_vocab_text):
             with open(args.extra_vocab_text, "r", encoding="utf-8") as ef:
@@ -235,8 +254,8 @@ def run_pretrain_prep(args: argparse.Namespace) -> None:
                     if cleaned and is_clean_text(cleaned, min_len=5):
                         f.write(cleaned + "\n")
 
-    sp_prefix = os.path.join(args.out_dir, f"tok{args.vocab_size}")
-    spm.SentencePieceTrainer.train(
+    sp_prefix = os.path.join(args.out_dir, f"tok{args.vocab_size}{args.tok_suffix}")
+    spm_kwargs = dict(
         input=spm_corpus_path,
         model_prefix=sp_prefix,
         vocab_size=args.vocab_size,
@@ -250,17 +269,144 @@ def run_pretrain_prep(args: argparse.Namespace) -> None:
         pad_id=-1,
         normalization_rule_name="identity",
     )
+    if args.chat_v2:
+        spm_kwargs["user_defined_symbols"] = CHAT_V2_SPECIAL_TOKENS
+
+    spm.SentencePieceTrainer.train(**spm_kwargs)
 
     sp_model_path = sp_prefix + ".model"
     tok_bin_path = sp_prefix + ".bin"
     export_sp_to_llama2c_bin(sp_model_path, tok_bin_path)
 
+    pretrain_prefix = f"pretrain{args.tok_suffix}"
     encode_stories_to_bin(
         all_stories,
         sp_model_path,
-        os.path.join(args.out_dir, "pretrain_train.bin"),
-        os.path.join(args.out_dir, "pretrain_val.bin"),
+        os.path.join(args.out_dir, f"{pretrain_prefix}_train.bin"),
+        os.path.join(args.out_dir, f"{pretrain_prefix}_val.bin"),
         val_ratio=args.val_ratio,
+    )
+
+
+def _parse_chat_turns(block: str) -> list[tuple[str, str]]:
+    turns: list[tuple[str, str]] = []
+    for raw_line in block.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^(User|LLeMon):\s*(.+)$", line)
+        if not m:
+            return []
+        turns.append((m.group(1), m.group(2).strip()))
+    if len(turns) < 2 or turns[0][0] != "User" or turns[-1][0] != "LLeMon":
+        return []
+    return turns
+
+
+def encode_masked_dialogues_to_npz(
+    blocks: list[str],
+    sp_model_path: str,
+    npz_out_path: str,
+    seq_len: int = 256,
+    val_ratio: float = 0.05,
+    seed: int = 42,
+) -> None:
+    """
+    Encode chaque dialogue en séquence isolée paddée à `seq_len` (zéro cross-talk entre dialogues !)
+    avec masquage strict de la loss (`y = -1` partout sauf sur les tokens de réponse de LLeMon + `<|end|>`).
+    Aligné token-pour-token avec `tokenizer_encode` en C (`<|user|>msg<|end|><|assistant|>`).
+    """
+    import numpy as np
+    import sentencepiece as spm
+
+    sp = spm.SentencePieceProcessor(model_file=sp_model_path)
+    user_id = sp.piece_to_id("<|user|>")
+    asst_id = sp.piece_to_id("<|assistant|>")
+    end_id = sp.piece_to_id("<|end|>")
+    unk_id = sp.unk_id()
+    use_v2_tags = (user_id != unk_id and asst_id != unk_id and end_id != unk_id)
+    if not use_v2_tags:
+        raise RuntimeError(
+            f"Le tokenizer {sp_model_path} ne contient pas <|user|>/<|assistant|>/<|end|>. "
+            "Ré-entraîne le tokenizer avec --chat-v2."
+        )
+
+    xs: list[np.ndarray] = []
+    ys: list[np.ndarray] = []
+    skipped_long = 0
+    skipped_parse = 0
+
+    for blk in blocks:
+        turns = _parse_chat_turns(blk)
+        if not turns:
+            skipped_parse += 1
+            continue
+
+        full_ids: list[int] = [sp.bos_id()]
+        pred_mask: list[int] = [0]
+
+        for role, msg in turns:
+            msg_ids = sp.encode(msg, out_type=int)
+            if not msg_ids:
+                full_ids = []
+                break
+            if role == "User":
+                full_ids.extend([user_id] + msg_ids + [end_id])
+                pred_mask.extend([0] * (len(msg_ids) + 2))
+            else:
+                full_ids.append(asst_id)
+                pred_mask.append(0)
+                full_ids.extend(msg_ids + [end_id])
+                pred_mask.extend([1] * (len(msg_ids) + 1))
+
+        if len(full_ids) < 4:
+            skipped_parse += 1
+            continue
+        if len(full_ids) > seq_len + 1:
+            skipped_long += 1
+            continue
+
+        x_arr = np.zeros(seq_len, dtype=np.uint16)
+        y_arr = np.full(seq_len, -1, dtype=np.int16)
+
+        n_x = min(seq_len, len(full_ids) - 1)
+        x_arr[:n_x] = np.asarray(full_ids[:n_x], dtype=np.uint16)
+        for j in range(n_x):
+            if pred_mask[j + 1] == 1:
+                y_arr[j] = full_ids[j + 1]
+
+        if np.any(y_arr != -1):
+            xs.append(x_arr)
+            ys.append(y_arr)
+
+    if not xs:
+        raise RuntimeError("Aucun dialogue valide encodé pour le fine-tuning masqué !")
+
+    rng = np.random.default_rng(seed)
+    order = np.arange(len(xs))
+    rng.shuffle(order)
+
+    val_count = max(1, int(len(xs) * val_ratio))
+    val_idx = order[:val_count]
+    train_idx = order[val_count:]
+
+    all_x = np.stack(xs, axis=0)
+    all_y = np.stack(ys, axis=0)
+
+    train_x, train_y = all_x[train_idx], all_y[train_idx]
+    val_x, val_y = all_x[val_idx], all_y[val_idx]
+    active_toks = int(np.sum(train_y != -1))
+
+    np.savez_compressed(
+        npz_out_path,
+        train_x=train_x,
+        train_y=train_y,
+        val_x=val_x,
+        val_y=val_y,
+    )
+    print(
+        f"[Masked FT] train={len(train_x)} dialogues ({active_toks:,} tokens réponse supervisés) | "
+        f"val={len(val_x)} dialogues | ignorés (longs={skipped_long}, format={skipped_parse}) -> {npz_out_path}"
     )
 
 
@@ -278,36 +424,56 @@ def run_finetune_prep(args: argparse.Namespace) -> None:
     for b in blocks:
         b = b.replace("<s>", "").strip()
         c = normalize_for_3ds(b)
-        if is_clean_text(c, min_len=15):
+        if is_clean_text(c, min_len=10):
             cleaned_blocks.append(c)
 
     if not cleaned_blocks:
         raise RuntimeError("Aucun bloc valide trouvé dans le fichier d'entrée !")
 
     print(f"[Finetune] {len(cleaned_blocks)} blocs valides extraits de {args.input}")
-    encode_stories_to_bin(
-        cleaned_blocks,
-        args.tokenizer,
-        os.path.join(args.out_dir, "finetune_train.bin"),
-        os.path.join(args.out_dir, "finetune_val.bin"),
-        val_ratio=max(0.05, args.val_ratio),
-    )
+    ft_prefix = f"finetune{args.tok_suffix}"
+    if args.chat_v2:
+        encode_masked_dialogues_to_npz(
+            cleaned_blocks,
+            args.tokenizer,
+            os.path.join(args.out_dir, f"{ft_prefix}_masked.npz"),
+            seq_len=args.seq_len,
+            val_ratio=max(0.05, args.val_ratio),
+        )
+    else:
+        encode_stories_to_bin(
+            cleaned_blocks,
+            args.tokenizer,
+            os.path.join(args.out_dir, f"{ft_prefix}_train.bin"),
+            os.path.join(args.out_dir, f"{ft_prefix}_val.bin"),
+            val_ratio=max(0.05, args.val_ratio),
+        )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Préparation du corpus et tokenizer LLeMon")
     parser.add_argument("--mode", choices=["pretrain", "finetune"], required=True)
+    parser.add_argument("--lang", choices=["bilingual", "fr", "en"], default="bilingual")
+    parser.add_argument("--tok-suffix", default=None, help="Suffixe de fichiers (ex: _fr, _en). Auto selon --lang.")
+    parser.add_argument("--chat-v2", action="store_true", help="Ajoute <|user|>, <|assistant|>, <|end|> et prépare le FT masqué")
+    parser.add_argument("--seq-len", type=int, default=256)
     parser.add_argument("--out-dir", default="data_prepared")
     parser.add_argument("--vocab-size", type=int, default=2048)
-    parser.add_argument("--target-mb", type=int, default=60, help="Taille cible totale EN+FR en Mo (pretrain)")
+    parser.add_argument("--target-mb", type=int, default=60, help="Taille cible totale du corpus en Mo (pretrain)")
     parser.add_argument("--en-dataset", default="roneneldan/TinyStories")
-    parser.add_argument("--fr-dataset", default="btecsec/tinystories-fr")
+    parser.add_argument("--fr-dataset", default="MaxLSB/LeCarnet")
+    parser.add_argument("--fr-dataset-extra", default="btecsec/tinystories-fr")
     parser.add_argument("--fr-lang-col", default=None)
     parser.add_argument("--extra-vocab-text", default=None, help="Texte perso optionnel pour enrichir le BPE")
     parser.add_argument("--input", default=None, help="Fichier texte perso pour le mode finetune")
-    parser.add_argument("--tokenizer", default=None, help="Chemin vers tok2048.model pour le mode finetune")
+    parser.add_argument("--tokenizer", default=None, help="Chemin vers tok2048*.model pour le mode finetune")
     parser.add_argument("--val-ratio", type=float, default=0.02)
     args = parser.parse_args()
+
+    if args.tok_suffix is None:
+        args.tok_suffix = f"_{args.lang}" if args.lang in ("fr", "en") else ""
+    if args.lang in ("fr", "en"):
+        args.chat_v2 = True
 
     if args.mode == "pretrain":
         run_pretrain_prep(args)

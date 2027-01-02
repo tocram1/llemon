@@ -43,7 +43,7 @@ export APP_TITLE       := LLeMon
 export APP_DESCRIPTION := Mini-LLM bilingue FR/EN embarqué sur Nintendo 3DS
 export APP_AUTHOR      := Anchorwave
 APP_VERSION_MAJOR      := 0
-APP_VERSION_MINOR      := 5
+APP_VERSION_MINOR      := 6
 APP_VERSION_MICRO      := 0
 
 TOPDIR ?= $(CURDIR)

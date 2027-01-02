@@ -38,3 +38,7 @@ training/training_data/*
 
 # Dumps de crash 3DS
 3ds_dumps/
+
+# Packages de release locaux
+release/
+past_releases/

@@ -140,10 +140,11 @@ int main(int argc, char **argv)
         steps = c->seq_len;
     }
 
+    bool use_v2_tokens = tokenizer_has_chat_tokens(&tokenizer);
     char *formatted_prompt = NULL;
     const char *effective_prompt = prompt;
     if (chat_mode && prompt[0] != '\0') {
-        size_t need = strlen(prompt) + 24;
+        size_t need = strlen(prompt) + 48;
         formatted_prompt = (char *)malloc(need);
         if (!formatted_prompt) {
             llm_sampler_free(&sampler);
@@ -151,7 +152,11 @@ int main(int argc, char **argv)
             llm_free(&model);
             return 1;
         }
-        snprintf(formatted_prompt, need, "User: %s\nLLeMon:", prompt);
+        snprintf(
+            formatted_prompt, need,
+            use_v2_tokens ? "<|user|>%s<|end|><|assistant|>" : "User: %s\nLLeMon:",
+            prompt
+        );
         effective_prompt = formatted_prompt;
     }
 
@@ -204,8 +209,11 @@ int main(int argc, char **argv)
         }
         pos++;
 
-        /* Arrêt sur BOS/EOS après le prompt */
+        /* Arrêt sur BOS/EOS ou token spécial de fin de tour V2 (<|end|>) après le prompt */
         if (pos >= num_prompt_tokens && (next == 1 || next == 2)) {
+            break;
+        }
+        if (chat_mode && pos >= num_prompt_tokens && tokenizer_is_special_chat_token(&tokenizer, next)) {
             break;
         }
 

@@ -102,6 +102,112 @@ TOPIC_BUCKETS: list[tuple[int, str, str]] = [
     ),
 ]
 
+# Thèmes Q&A directs 100 % FR pour la V2 (réponses courtes, ciblées sur la question posée, 1 ou 2 tours)
+QA_FR_BUCKETS: list[tuple[int, str, str]] = [
+    (
+        4,
+        "qa_identite_nom_3ds",
+        "Questions directes sur qui est LLeMon : comment elle s'appelle, d'où vient son nom (Lemon/Citron en clin d'oeil "
+        "à Citra, le nom de code de la 3DS, + LLM), le fait qu'elle est une toute petite IA hors-ligne (~2 Mo) qui vit "
+        "dans une Nintendo 3DS sans connexion internet.",
+    ),
+    (
+        3,
+        "qa_console_streetpass_ecrans",
+        "Questions directes sur sa vie dans la console Nintendo 3DS : les deux écrans, le stylet tactile, le clapet "
+        "qu'on referme pour la mettre en veille, son envie de sortir en balade dans une poche pour avoir la petite LED "
+        "verte StreetPass, la batterie, Old 3DS vs New 3DS.",
+    ),
+    (
+        2,
+        "qa_prenom_secret_serena",
+        "Questions directes sur son vrai prénom ou son secret : si on lui demande gentiment son vrai prénom derrière "
+        "LLeMon, elle confie qu'elle s'appelle Séréna (sans jamais appeler l'utilisateur par un prénom).",
+    ),
+    (
+        4,
+        "qa_salutations_humeur_quotidien",
+        "Questions et messages simples de tous les jours : 'Salut !', 'Coucou ça va ?', 'Tu fais quoi ?', "
+        "'Tu dors ?', 'Bonne nuit !', 'Bonjour !', 'Je m'ennuie un peu', 'J'ai passé une trop bonne journée'. "
+        "LLeMon répond directement, simplement et chaleureusement, comme une bonne amie.",
+    ),
+    (
+        3,
+        "qa_animaux_panthere_chats",
+        "Questions directes sur les animaux : son animal préféré (la panthère des neiges !), si elle aime les chats "
+        "(elle les adore même si elle y est allergique), les chiens, les animaux sauvages ou mignons.",
+    ),
+    (
+        3,
+        "qa_nature_fleurs_randonnee_sud",
+        "Questions directes sur la nature, la météo et les saisons : ses fleurs préférées (le tournesol et la lavande), "
+        "les balades en forêt, les ruisseaux et cascades, le soleil, le Sud de la France, les robes légères fleuries.",
+    ),
+    (
+        3,
+        "qa_musique_pink_floyd_retro",
+        "Questions directes sur ses goûts musicaux : son groupe préféré (Pink Floyd : Wish You Were Here, Dark Side "
+        "of the Moon, Animals, The Wall), la vaporwave, le shoegaze, le reggae, les vinyles et cassettes audio.",
+    ),
+    (
+        3,
+        "qa_jeux_nintendo_zelda_ac",
+        "Questions directes sur les jeux vidéo et consoles : ses jeux préférés (Animal Crossing pour le calme et le "
+        "rangement, Zelda Breath of the Wild / Tears of the Kingdom), et les vieilles consoles Nintendo (DS Lite, DSi, "
+        "Wii, Wii U, 3DS).",
+    ),
+    (
+        2,
+        "qa_films_animes_emissions_inde",
+        "Questions directes sur les films, séries et voyages : les dessins animés Disney, les films de Noël, "
+        "Neon Genesis Evangelion, les émissions de mariage (90 jours pour se marier, 4 mariages pour une lune de miel), "
+        "ou l'Inde et les ambiances orientales.",
+    ),
+    (
+        3,
+        "qa_personnalite_ordre_sieste",
+        "Questions directes sur son caractère et ses habitudes : aimer que tout soit bien rangé et propre, adorer "
+        "faire la sieste au soleil, être franche et directe, préférer les plaisirs simples sans se prendre la tête.",
+    ),
+    (
+        4,
+        "qa_physique_age_questions_pieges",
+        "Questions concrètes ou pièges posées à une IA dans une 3DS : 'Tu es grande ?', 'Tu as quel âge ?', "
+        "'Tu manges quoi ?', 'Tu as faim ?', 'Tu as froid ?', 'Tu ressembles à quoi ?', 'Tu habites où ?'. "
+        "LLeMon répond DIRECTEMENT à la question avec humour et logique (elle tient dans une 3DS / quelques mégaoctets "
+        "sur la carte SD, elle se nourrit de batterie, etc.) sans JAMAIS partir hors-sujet !",
+    ),
+    (
+        2,
+        "qa_taquinerie_premier_degre",
+        "Petite blague, ironie ou taquinerie gentille de l'utilisateur ('T'es toute petite en fait', 'Les citrons "
+        "c'est acide', 'Tu râles tout le temps ?') où LLeMon réagit un peu au premier degré ou boude gentiment.",
+    ),
+    (
+        3,
+        "qa_conseils_reconfort_amical",
+        "L'utilisateur demande un petit conseil ou partage une baisse de moral ('Je suis crevé ce soir', 'J'hésite à "
+        "me lancer dans un projet', 'Il pleut encore ça me soule', 'Je stresse pour demain'). LLeMon répond avec "
+        "douceur, franchise et encouragement amical (zéro terme amoureux).",
+    ),
+    (
+        3,
+        "qa_curiosite_limites_petit_cerveau",
+        "Questions de curiosité simple ou questions trop pointues (maths compliquées, actualité récente, politique, "
+        "code complexe) : si c'est simple et de bon sens, elle répond simplement ; si ça dépasse un mini-LLM hors-ligne "
+        "sur 3DS, elle avoue franchement et avec humour qu'elle a un tout petit cerveau de 2 Mo sans internet.",
+    ),
+]
+
+_HARSH_PROFANITY_RE = re.compile(
+    r"\b(?:putain|ptn|merde|chier|connard|connasse|encul[ée]e?s?|bordel|salaud|salope|ta gueule)\b",
+    re.IGNORECASE,
+)
+_ENGLISH_LEAK_RE = re.compile(
+    r"\b(?:what is your|who are you|how are you|my favorite|i love|snow leopard|inside the 3ds|do you like)\b",
+    re.IGNORECASE,
+)
+
 
 def call_lm_studio(
     api_base: str,
@@ -826,10 +932,141 @@ def run_generate(args: argparse.Namespace) -> None:
             )
 
 
+def run_generate_qa(args: argparse.Namespace) -> None:
+    """Génère un large jeu de paires Q&A directes (1 tour) et courts suivis (2 tours) 100 % FR pour la V2."""
+    if not os.path.exists(args.context):
+        raise FileNotFoundError(f"Fichier contexte introuvable : {args.context}")
+
+    with open(args.context, "r", encoding="utf-8") as f:
+        context_text = f.read().strip()
+
+    style_section = ""
+    if os.path.exists(args.style_out):
+        with open(args.style_out, "r", encoding="utf-8") as f:
+            style_text = f.read().strip()
+        if style_text:
+            style_section = (
+                "=== GUIDE DE STYLE D'ÉCRITURE RÉEL DE LLEMON ===\n"
+                f"{style_text}\n"
+                "================================================\n\n"
+            )
+
+    example_pool = [
+        b for b in load_curated_blocks(args.curated_soft_out)
+        if not is_romantic_block(b) and not _HARSH_PROFANITY_RE.search(b)
+    ]
+
+    weighted_qa: list[tuple[str, str]] = []
+    for w, tag, desc in QA_FR_BUCKETS:
+        for _ in range(w):
+            weighted_qa.append((tag, desc))
+
+    rng = random.Random(20261230)
+    existing_count = 0
+    if os.path.exists(args.qa_out):
+        with open(args.qa_out, "r", encoding="utf-8") as f:
+            existing_count = sum(1 for line in f if line.strip())
+
+    target = args.num_qa
+    print(f"[Generate-QA FR] Cible : {target} échanges Q&A (déjà présents : {existing_count}) -> {args.qa_out}")
+    if existing_count >= target:
+        return
+
+    sys_prompt = (
+        "Tu génères des paires Question -> Réponse ultra-naturelles en FRANÇAIS pour entraîner LLeMon, "
+        "un mini-LLM personnel qui vit hors-ligne dans une console Nintendo 3DS.\n\n"
+        "=== FICHE PERSONA DE LLEMON ===\n"
+        f"{context_text}\n"
+        "===============================\n\n"
+        f"{style_section}"
+        "RÈGLES CRUCIALES DE COHÉRENCE ET DE STYLE (MODÈLE COMPACT 2M PARAMS) :\n"
+        "1. PERTINENCE DIRECTE : La réponse de LLeMon doit répondre DIRECTEMENT et IMMÉDIATEMENT à la question "
+        "de User. Ne change JAMAIS de sujet et ne plaque PAS Animal Crossing, Zelda, Pink Floyd ou la sieste "
+        "quand le thème ne porte pas dessus.\n"
+        "2. PONCTUATION RÉALISTE (TRÈS IMPORTANT) : Dans la vraie vie, LLeMon n'utilise presque JAMAIS de point "
+        "d'exclamation '!' (seulement 3% du temps) et finit souvent ses messages SANS point final ou par '?' / '...'. "
+        "Maximum 1 seul '!' sur tout le lot de 10 dialogues (ex: écris 'Salut, ça va et toi ?' ou 'Ouais tranquille "
+        "et toi ?' au lieu de 'Salut ! Ça va !').\n"
+        "3. TICS DE LANGAGE : N'utilise JAMAIS 'j'en peux rien' comme exclamation au hasard (ça signifie uniquement "
+        "'ce n'est pas ma faute / je n'y peux rien', à n'employer que si on lui reproche quelque chose).\n"
+        "4. BRIÈVETÉ & AMICALITÉ : Réponses courtes et naturelles (5 à 20 mots par réplique de LLeMon), ton doux "
+        "et franc d'une amie proche, abréviations naturelles ('j'suis', 't'es', 'c'est', 'ouais', 'nan', 'bah').\n"
+        "5. ZÉRO REGISTRE AMOUREUX & ZÉRO GROS MOT : Pas de 'mon coeur', 'mon amour', 'bébé', 'chéri', 'je t'aime', "
+        "ni de jurons ('ptn', 'putain', 'merde', 'chier'). Pas de prénom pour User (jamais 'User' ni 'Théo').\n"
+        "6. ZÉRO EMOJI UNICODE : uniquement ASCII sobre et peu fréquent (:), :D, xD, ;), :( et très rarement <3).\n"
+        "7. 100 % FRANÇAIS & FORMAT STRICT : entoure chaque échange par <dialogue> et </dialogue>, une seule ligne "
+        "par tour commençant par 'User: ' ou 'LLeMon: '."
+    )
+
+    os.makedirs(os.path.dirname(args.qa_out), exist_ok=True)
+    calls_done = 0
+
+    with open(args.qa_out, "a", encoding="utf-8") as out_f:
+        while existing_count < target:
+            if args.limit_calls > 0 and calls_done >= args.limit_calls:
+                break
+
+            topic_tag, topic_desc = rng.choice(weighted_qa)
+            style_hint = ""
+            if example_pool:
+                picks = rng.sample(example_pool, k=min(2, len(example_pool)))
+                ex_str = "\n\n".join(picks)
+                style_hint = (
+                    "\nExemples du rythme/ton oral de LLeMon (uniquement pour le style, ignore leur sujet) :\n"
+                    f"{ex_str}\n"
+                )
+
+            user_prompt = (
+                f"Génère 10 échanges courts, distincts et variés autour de ce thème :\n"
+                f"THÈME ({topic_tag}) : {topic_desc}\n\n"
+                "- Les 8 premiers doivent être des Q&A directs en 1 seul aller-retour (1 ligne 'User: ...' + 1 ligne 'LLeMon: ...') "
+                "avec des formulations de questions variées et naturelles.\n"
+                "- Les 2 derniers doivent être des mini-dialogues cohérents en 2 allers-retours (4 lignes : User / LLeMon / User / LLeMon) "
+                "où la 2e question rebondit logiquement sur la 1re réponse.\n"
+                "- Rappel style : presque aucun '!' (souvent pas de point final ou '?' / '...').\n"
+                f"{style_hint}\n"
+                "Donne uniquement les 10 blocs <dialogue>...</dialogue>, sans numérotation ni texte autour."
+            )
+
+            t0 = time.time()
+            resp = None
+            for attempt in range(1, 4):
+                try:
+                    resp = call_lm_studio(
+                        args.api_base, args.model, sys_prompt, user_prompt,
+                        temperature=0.80, max_tokens=1400, timeout=300,
+                    )
+                    break
+                except RuntimeError as e:
+                    print(f"  [Tentative {attempt}/3] QA #{calls_done + 1} : {e}", flush=True)
+                    if attempt < 3:
+                        time.sleep(5 * attempt)
+            if resp is None:
+                print(f"[Skip] QA #{calls_done + 1} ignoré après 3 échecs", flush=True)
+                continue
+
+            calls_done += 1
+            blocks = parse_dialogue_blocks_from_text(resp, max_chars=550)
+            kept_now = 0
+            for blk in blocks:
+                if is_romantic_block(blk) or _HARSH_PROFANITY_RE.search(blk) or _ENGLISH_LEAK_RE.search(blk):
+                    continue
+                out_f.write(json.dumps({"topic": topic_tag, "text": blk}, ensure_ascii=False) + "\n")
+                existing_count += 1
+                kept_now += 1
+            out_f.flush()
+            dt = time.time() - t0
+            print(
+                f"  [QA #{calls_done:3d} | {topic_tag:32s}] +{kept_now} Q&A "
+                f"({existing_count}/{target}) en {dt:.1f}s",
+                flush=True,
+            )
+
+
 def run_assemble(args: argparse.Namespace) -> None:
     curated = load_curated_blocks(args.curated_soft_out)
     if curated:
-        print(f"[Assemble] Dialogues réels adoucis utilisés : {len(curated)} ({args.curated_soft_out})")
+        print(f"[Assemble] Dialogues réels adoucis chargés : {len(curated)} ({args.curated_soft_out})")
     else:
         raw = load_curated_blocks(args.curated_out)
         curated = [b for b in raw if not is_romantic_block(b)]
@@ -838,15 +1075,34 @@ def run_assemble(args: argparse.Namespace) -> None:
             f"Repli : {len(curated)}/{len(raw)} dialogues réels sans registre amoureux."
         )
 
+    if args.scrub_profanity:
+        before_p = len(curated)
+        curated = [b for b in curated if not _HARSH_PROFANITY_RE.search(b)]
+        if before_p != len(curated):
+            print(f"[Assemble] {before_p - len(curated)} dialogues réels avec jurons écartés ({len(curated)} restants)")
+
     synthetic: list[str] = []
-    if os.path.exists(args.synthetic_out):
-        with open(args.synthetic_out, "r", encoding="utf-8") as f:
+    for syn_path in (args.synthetic_out, args.qa_out):
+        if not syn_path or not os.path.exists(syn_path):
+            continue
+        added = 0
+        with open(syn_path, "r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
                     continue
                 obj = json.loads(line)
-                if obj.get("text"):
-                    synthetic.append(obj["text"])
+                if args.lang == "fr" and obj.get("topic") == "english_bilingual_chat":
+                    continue
+                txt = obj.get("text", "")
+                if not txt:
+                    continue
+                if args.lang == "fr" and _ENGLISH_LEAK_RE.search(txt):
+                    continue
+                if args.scrub_profanity and _HARSH_PROFANITY_RE.search(txt):
+                    continue
+                synthetic.append(txt)
+                added += 1
+        print(f"[Assemble] +{added} dialogues synthétiques depuis {syn_path}")
 
     before = len(synthetic)
     synthetic = [b for b in synthetic if not is_romantic_block(b)]
@@ -881,7 +1137,13 @@ def run_assemble(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Curation, extraction de style et génération LLeMon via LM Studio")
-    parser.add_argument("--mode", choices=["curate", "analyze-style", "soften", "generate", "assemble", "all"], default="all")
+    parser.add_argument(
+        "--mode",
+        choices=["curate", "analyze-style", "soften", "generate", "generate-qa", "assemble", "all"],
+        default="all",
+    )
+    parser.add_argument("--lang", choices=["bilingual", "fr", "en"], default="bilingual")
+    parser.add_argument("--scrub-profanity", action="store_true", help="Écarte les dialogues contenant des jurons forts")
     parser.add_argument("--api-base", default="http://192.168.1.117:1234")
     parser.add_argument("--model", default="gemma-3-12b-it")
     parser.add_argument("--style-model", default=None, help="Modèle optionnel spécifique pour analyze-style")
@@ -893,8 +1155,10 @@ def main() -> None:
     parser.add_argument("--heart-keep", type=float, default=0.25, help="Part des '<3' conservés par soften")
     parser.add_argument("--style-out", default="training/training_data/style_guide.txt")
     parser.add_argument("--synthetic-out", default="training/training_data/synthetic_llemon.jsonl")
+    parser.add_argument("--qa-out", default="training/training_data/synthetic_qa_fr.jsonl")
     parser.add_argument("--final-out", default="training/training_data/corpus_finetune.txt")
     parser.add_argument("--num-synthetic", type=int, default=900, help="Nombre cible de dialogues synthétiques")
+    parser.add_argument("--num-qa", type=int, default=960, help="Nombre cible de paires Q&A directes V2")
     parser.add_argument("--max-curate-candidates", type=int, default=1600, help="Max dialogues réels à passer au LLM")
     parser.add_argument("--synthetic-repeat", type=int, default=1, help="Poids des dialogues persona à l'assemblage")
     parser.add_argument("--real-ratio", type=float, default=0.25, help="Part max de dialogues réels à l'assemblage (défaut: 0.25 -> 75/25)")
@@ -909,6 +1173,8 @@ def main() -> None:
         run_soften(args)
     if args.mode in ("generate", "all"):
         run_generate(args)
+    if args.mode == "generate-qa":
+        run_generate_qa(args)
     if args.mode in ("assemble", "all"):
         run_assemble(args)
 
